@@ -8,6 +8,7 @@ from app.models.restricao import RestricaoProfessor
 from app.models.atividade_fora_sala import AtividadeForaSala
 from app.models.grade import AulaAlocada, HorarioSalvo
 from app.models.matriz_curricular import MatrizCurricularItem
+from app.models.periodo_letivo import PeriodoLetivo
 
 __all__ = [
     "Usuario",
@@ -21,4 +22,5 @@ __all__ = [
     "AulaAlocada",
     "HorarioSalvo",
     "MatrizCurricularItem",
+    "PeriodoLetivo",
 ]

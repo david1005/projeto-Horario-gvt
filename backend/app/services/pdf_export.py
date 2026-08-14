@@ -81,13 +81,14 @@ def gerar_pdf_horario_geral(
 
 def gerar_pdf_horario_turma(
     *,
+    periodo_letivo: str,
     semestre: int,
     grade: dict[str, int],
     fixas: list[str],
     turma: Turma,
     atribuicoes_por_id: dict[int, Atribuicao],
 ) -> bytes:
-    title = f"HORARIO DA TURMA - {turma.ano}{turma.curso.sigla} {turma.nome} - 2026.{semestre}"
+    title = f"HORARIO DA TURMA - {turma.ano}{turma.curso.sigla} {turma.nome} - {periodo_letivo}"
     return _gerar_pdf_semana(
         title=title,
         grade=grade,
@@ -98,12 +99,13 @@ def gerar_pdf_horario_turma(
 
 def gerar_pdf_horario_professor(
     *,
+    periodo_letivo: str,
     semestre: int,
     grade: dict[str, int],
     professor: Professor,
     atribuicoes_por_id: dict[int, Atribuicao],
 ) -> bytes:
-    title = f"HORARIO DO PROFESSOR - {professor.nome} - 2026.{semestre}"
+    title = f"HORARIO DO PROFESSOR - {professor.nome} - {periodo_letivo}"
     return _gerar_pdf_semana(
         title=title,
         grade=grade,

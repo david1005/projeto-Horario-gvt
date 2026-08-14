@@ -25,6 +25,11 @@ const AUTH_API_URL = `${API_BASE_URL}/api/auth`;
 const BACKUP_API_URL = `${API_BASE_URL}/api/backups`;
 const DIAS_SEMANA = ["Segunda", "Terca", "Quarta", "Quinta", "Sexta"];
 const PERIODOS = Array.from({ length: 9 }, (_, index) => index + 1);
+const PERIODOS_LETIVOS_FALLBACK = Array.from({ length: 6 }, (_, index) => {
+  const ano = 2026 + Math.floor(index / 2);
+  const semestre = (index % 2) + 1;
+  return `${ano}.${semestre}`;
+});
 const PERIODOS_POR_TURNO: Record<string, number[]> = {
   manha: [1, 2, 3, 4, 5],
   tarde: [6, 7, 8, 9],
@@ -45,12 +50,19 @@ const tiposAtividade = [
   { value: "outra", label: "Outra" },
 ];
 
-type View = "cadastros" | "matriz" | "professores" | "disciplinas" | "turmas" | "atividades" | "grade" | "por_turma" | "backups" | "usuarios";
+type View = "cadastros" | "matriz" | "periodos" | "professores" | "disciplinas" | "turmas" | "atividades" | "grade" | "por_turma" | "backups" | "usuarios";
 
 type Curso = {
   id: number;
   nome: string;
   sigla: string;
+};
+
+type PeriodoLetivo = {
+  id: number;
+  codigo: string;
+  descricao?: string | null;
+  ativo: boolean;
 };
 
 type Professor = {
@@ -102,6 +114,7 @@ type Atribuicao = {
   turma_nome: string;
   aulas_semanais: number;
   prefere_aula_dupla: boolean;
+  periodo_letivo: string;
   semestre: number;
   observacoes?: string | null;
 };
@@ -112,6 +125,7 @@ type AtividadeForaSala = {
   professor_nome: string;
   tipo: string;
   aulas_semanais: number;
+  periodo_letivo: string;
   semestre: number;
   observacoes?: string | null;
 };
@@ -119,6 +133,7 @@ type AtividadeForaSala = {
 type HorarioSalvo = {
   id: number;
   nome: string;
+  periodo_letivo: string;
   semestre: number;
   grade: Record<string, number>;
   fixas: string[];
@@ -165,7 +180,9 @@ function App() {
   const [autenticado, setAutenticado] = useState(!!localStorage.getItem("token"));
   const [usuarioAtual, setUsuarioAtual] = useState<{ nome: string; perfil: string } | null>(null);
   const [view, setView] = useState<View>("cadastros");
+  const [sidebarRecolhida, setSidebarRecolhida] = useState(localStorage.getItem("sidebar_recolhida") === "true");
   const [cursos, setCursos] = useState<Curso[]>([]);
+  const [periodosLetivos, setPeriodosLetivos] = useState<PeriodoLetivo[]>([]);
   const [professores, setProfessores] = useState<Professor[]>([]);
   const [disciplinas, setDisciplinas] = useState<Disciplina[]>([]);
   const [matrizCurricular, setMatrizCurricular] = useState<MatrizCurricularItem[]>([]);
@@ -176,6 +193,7 @@ function App() {
   const [status, setStatus] = useState("Carregando dados...");
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState<EditingState>(null);
+  const periodosDisponiveis = useMemo(() => codigosPeriodosLetivos(periodosLetivos), [periodosLetivos]);
 
   // Recupera informações do usuário do localStorage
   useEffect(() => {
@@ -192,6 +210,13 @@ function App() {
     localStorage.removeItem("usuario_perfil");
     setAutenticado(false);
     setUsuarioAtual(null);
+  }
+
+  function alternarSidebar() {
+    setSidebarRecolhida((atual) => {
+      localStorage.setItem("sidebar_recolhida", String(!atual));
+      return !atual;
+    });
   }
 
   const cargaPorProfessor = useMemo(() => {
@@ -225,8 +250,9 @@ function App() {
   async function loadData() {
     setLoading(true);
     try {
-      const [cursosRes, professoresRes, disciplinasRes, matrizRes, turmasRes, atribuicoesRes, atividadesRes, horariosRes] = await Promise.all([
+      const [cursosRes, periodosRes, professoresRes, disciplinasRes, matrizRes, turmasRes, atribuicoesRes, atividadesRes, horariosRes] = await Promise.all([
         fetch(`${API_URL}/cursos`),
+        fetch(`${API_URL}/periodos-letivos`),
         fetch(`${API_URL}/professores`),
         fetch(`${API_URL}/disciplinas`),
         fetch(`${API_URL}/matriz-curricular`),
@@ -236,11 +262,12 @@ function App() {
         fetch(`${API_URL}/horarios`),
       ]);
 
-      if (![cursosRes, professoresRes, disciplinasRes, matrizRes, turmasRes, atribuicoesRes, atividadesRes, horariosRes].every((res) => res.ok)) {
+      if (![cursosRes, periodosRes, professoresRes, disciplinasRes, matrizRes, turmasRes, atribuicoesRes, atividadesRes, horariosRes].every((res) => res.ok)) {
         throw new Error("Nao foi possivel carregar todos os cadastros.");
       }
 
       setCursos(await cursosRes.json());
+      setPeriodosLetivos(await periodosRes.json());
       setProfessores(await professoresRes.json());
       setDisciplinas(await disciplinasRes.json());
       setMatrizCurricular(await matrizRes.json());
@@ -340,21 +367,31 @@ function App() {
           setUsuarioAtual({ nome, perfil });
         }} />
       ) : (
-        <main className="app-shell">
+        <main className={sidebarRecolhida ? "app-shell sidebar-collapsed" : "app-shell"}>
       <aside className="sidebar">
-        <div>
-          <strong>Horario GVT</strong>
-          <span>Organizacao escolar</span>
-          {usuarioAtual && <span style={{ fontSize: "12px", marginTop: "4px", opacity: 0.8 }}>{usuarioAtual.nome}</span>}
+        <div className="sidebar-header">
+          <div className="sidebar-brand">
+            <strong>Horario GVT</strong>
+            <span>Organizacao escolar</span>
+            {usuarioAtual && <span className="sidebar-user">{usuarioAtual.nome}</span>}
+          </div>
+          <button
+            className="sidebar-toggle"
+            onClick={alternarSidebar}
+            title={sidebarRecolhida ? "Expandir menu" : "Recolher menu"}
+            type="button"
+          >
+            {sidebarRecolhida ? <ChevronRight size={18} /> : <ChevronLeft size={18} />}
+          </button>
         </div>
         <nav>
           <NavButton active={view === "cadastros"} icon={<CalendarDays size={18} />} label="Cadastros" onClick={() => setView("cadastros")} />
-          <NavButton active={view === "matriz"} icon={<ClipboardList size={18} />} label="Matriz Curricular" onClick={() => setView("matriz")} />
+          <NavButton active={view === "periodos"} icon={<CalendarDays size={18} />} label="Periodos" onClick={() => setView("periodos")} />
+          <NavButton active={view === "grade"} icon={<WandSparkles size={18} />} label="Grade" onClick={() => setView("grade")} />
           <NavButton active={view === "professores"} icon={<UserRound size={18} />} label="Professores" onClick={() => setView("professores")} />
           <NavButton active={view === "disciplinas"} icon={<GraduationCap size={18} />} label="Disciplinas" onClick={() => setView("disciplinas")} />
           <NavButton active={view === "turmas"} icon={<UsersRound size={18} />} label="Turmas" onClick={() => setView("turmas")} />
           <NavButton active={view === "atividades"} icon={<ClipboardList size={18} />} label="Atividades" onClick={() => setView("atividades")} />
-          <NavButton active={view === "grade"} icon={<WandSparkles size={18} />} label="Grade" onClick={() => setView("grade")} />
           <NavButton active={view === "por_turma"} icon={<CalendarDays size={18} />} label="Por turma" onClick={() => setView("por_turma")} />
           <NavButton active={view === "backups"} icon={<DatabaseBackup size={18} />} label="Backups" onClick={() => setView("backups")} />
           {usuarioAtual?.perfil === "admin" && (
@@ -362,12 +399,11 @@ function App() {
           )}
         </nav>
         <button 
-          className="secondary" 
+          className="secondary sidebar-logout" 
           onClick={fazerLogout}
-          style={{ marginTop: "auto", width: "100%", justifyContent: "flex-start" }}
           type="button"
         >
-          <LogOut size={18} /> Sair
+          <LogOut size={18} /> <span>Sair</span>
         </button>
       </aside>
 
@@ -391,6 +427,7 @@ function App() {
             professores={professores}
             disciplinas={disciplinas}
             matrizCurricular={matrizCurricular}
+            periodosLetivos={periodosDisponiveis}
             turmas={turmas}
             atribuicoes={atribuicoes}
             cargaPorProfessor={cargaPorProfessor}
@@ -405,13 +442,13 @@ function App() {
           <ProfessoresView professores={professores} atribuicoes={atribuicoes} cargaPorProfessor={cargaPorProfessor} />
         )}
 
-        {view === "matriz" && (
-          <MatrizCurricularView
-            cursos={cursos}
-            disciplinas={disciplinas}
-            matrizCurricular={matrizCurricular}
+        {view === "periodos" && (
+          <PeriodosLetivosView
             onDelete={deleteJson}
+            onReload={loadData}
             onSubmit={submitJson}
+            onUpdate={updateJson}
+            periodos={periodosLetivos}
           />
         )}
 
@@ -426,6 +463,7 @@ function App() {
         {view === "atividades" && (
           <AtividadesView
             atividades={atividades}
+            periodosLetivos={periodosDisponiveis}
             professores={professores}
             onDelete={deleteJson}
             onEdit={setEditing}
@@ -434,11 +472,11 @@ function App() {
         )}
 
         {view === "grade" && (
-          <GradeView turmas={turmas} atribuicoes={atribuicoes} horarios={horarios} onHorariosChanged={loadData} />
+          <GradeView turmas={turmas} atribuicoes={atribuicoes} horarios={horarios} onHorariosChanged={loadData} periodosLetivos={periodosDisponiveis} />
         )}
 
         {view === "por_turma" && (
-          <TurmaGradeView turmas={turmas} atribuicoes={atribuicoes} horarios={horarios} />
+          <TurmaGradeView turmas={turmas} atribuicoes={atribuicoes} horarios={horarios} periodosLetivos={periodosDisponiveis} />
         )}
 
         {view === "backups" && (
@@ -460,6 +498,7 @@ function App() {
               setEditing(null);
             }}
             professores={professores}
+            periodosLetivos={periodosDisponiveis}
             turmas={turmas}
           />
         )}
@@ -543,6 +582,7 @@ function LoginScreen({ onLogin }: { onLogin: (nome: string, perfil: string) => v
 
 function CadastrosView({
   cursos,
+  periodosLetivos,
   professores,
   disciplinas,
   matrizCurricular,
@@ -555,6 +595,7 @@ function CadastrosView({
   onUpdate,
 }: {
   cursos: Curso[];
+  periodosLetivos: string[];
   professores: Professor[];
   disciplinas: Disciplina[];
   matrizCurricular: MatrizCurricularItem[];
@@ -608,6 +649,7 @@ function CadastrosView({
           professores={professores}
           disciplinas={disciplinas}
           matrizCurricular={matrizCurricular}
+          periodosLetivos={periodosLetivos}
           turmas={turmas}
           onSubmit={onSubmit}
         />
@@ -713,7 +755,7 @@ function CadastrosView({
         </ListPanel>}
       </section>
 
-      <AtribuicoesTable atribuicoes={atribuicoes} onDelete={onDelete} onEdit={onEdit} />
+      <AtribuicoesTable atribuicoes={atribuicoes} onDelete={onDelete} onEdit={onEdit} periodosLetivos={periodosLetivos} />
     </>
   );
 }
@@ -964,6 +1006,190 @@ function BackupsView({ onStatus }: { onStatus: (status: string) => void }) {
   );
 }
 
+function PeriodosLetivosView({
+  onDelete,
+  onReload,
+  onSubmit,
+  periodos,
+}: {
+  onDelete: DeleteHandler;
+  onReload: () => Promise<void>;
+  onSubmit: SubmitHandler;
+  onUpdate: UpdateHandler;
+  periodos: PeriodoLetivo[];
+}) {
+  const [codigo, setCodigo] = useState("");
+  const [ativo, setAtivo] = useState(periodos.length === 0);
+  const [origem, setOrigem] = useState("");
+  const [destino, setDestino] = useState("");
+  const [copiarCargas, setCopiarCargas] = useState(true);
+  const [copiarAtividades, setCopiarAtividades] = useState(true);
+  const [copiarHorarios, setCopiarHorarios] = useState(false);
+  const [aproveitando, setAproveitando] = useState(false);
+  const periodosOrdenados = [...periodos].sort((a, b) => b.codigo.localeCompare(a.codigo));
+  const codigos = periodosOrdenados.map((periodo) => periodo.codigo);
+
+  async function ativarPeriodo(periodo: PeriodoLetivo) {
+    const response = await fetch(`${API_URL}/periodos-letivos/${periodo.id}/ativar`, { method: "POST" });
+    if (!response.ok) {
+      window.alert("Nao foi possivel ativar este periodo.");
+      return;
+    }
+    await onReload();
+  }
+
+  async function aproveitarDados() {
+    if (!origem || !destino || origem === destino) {
+      window.alert("Escolha periodos diferentes para origem e destino.");
+      return;
+    }
+    setAproveitando(true);
+    try {
+      const response = await fetch(`${API_URL}/periodos-letivos/aproveitar`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          origem,
+          destino,
+          copiar_cargas: copiarCargas,
+          copiar_atividades: copiarAtividades,
+          copiar_horarios: copiarHorarios,
+        }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(data?.detail ?? "Nao foi possivel aproveitar os dados.");
+      }
+      await onReload();
+      window.alert(
+        `Aproveitamento concluido.\n` +
+        `Cargas: ${data.cargas_criadas} criadas, ${data.cargas_ignoradas} ignoradas.\n` +
+        `Atividades: ${data.atividades_criadas} criadas, ${data.atividades_ignoradas} ignoradas.\n` +
+        `Horarios: ${data.horarios_criados} criados, ${data.horarios_ignorados} ignorados.`
+      );
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "Erro ao aproveitar dados.");
+    } finally {
+      setAproveitando(false);
+    }
+  }
+
+  return (
+    <>
+      <section className="form-grid activity-form-grid">
+        <FormPanel title="Periodo letivo" icon={<CalendarDays size={18} />}>
+          <form
+            onSubmit={async (event) => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              const data = new FormData(form);
+              await onSubmit("periodos-letivos", form, {
+                codigo,
+                descricao: data.get("descricao") || codigo,
+                ativo,
+              });
+              setCodigo("");
+              setAtivo(false);
+            }}
+          >
+            <input
+              name="codigo"
+              onChange={(event) => setCodigo(event.target.value)}
+              pattern="^[0-9]{4}\.[12]$"
+              placeholder="Ex: 2027.1"
+              required
+              value={codigo}
+            />
+            <input name="descricao" placeholder="Descricao opcional" />
+            <label className="checkbox-line">
+              <input checked={ativo} onChange={(event) => setAtivo(event.target.checked)} type="checkbox" />
+              Definir como periodo ativo
+            </label>
+            <button className="primary" type="submit"><Plus size={16} /> Salvar periodo</button>
+          </form>
+        </FormPanel>
+
+        <section className="panel">
+          <div className="panel-title">
+            <BookOpen size={18} />
+            <h2>Como usar</h2>
+          </div>
+          <p className="empty">
+            O periodo ativo vira a primeira opcao nos cadastros de carga, atividades e montagem da grade.
+          </p>
+        </section>
+      </section>
+
+      <section className="panel wide-panel">
+        <div className="panel-title">
+          <RefreshCw size={18} />
+          <h2>Aproveitar dados de outro periodo</h2>
+        </div>
+        <div className="table-filter-panel">
+          <select aria-label="Periodo de origem" onChange={(event) => setOrigem(event.target.value)} value={origem}>
+            <option value="">Origem</option>
+            {codigos.map((codigoPeriodo) => (
+              <option key={codigoPeriodo} value={codigoPeriodo}>{codigoPeriodo}</option>
+            ))}
+          </select>
+          <select aria-label="Periodo de destino" onChange={(event) => setDestino(event.target.value)} value={destino}>
+            <option value="">Destino</option>
+            {codigos.map((codigoPeriodo) => (
+              <option key={codigoPeriodo} value={codigoPeriodo}>{codigoPeriodo}</option>
+            ))}
+          </select>
+          <label className="checkbox-line compact-checkbox">
+            <input checked={copiarCargas} onChange={(event) => setCopiarCargas(event.target.checked)} type="checkbox" />
+            Cargas
+          </label>
+          <label className="checkbox-line compact-checkbox">
+            <input checked={copiarAtividades} onChange={(event) => setCopiarAtividades(event.target.checked)} type="checkbox" />
+            Atividades
+          </label>
+          <label className="checkbox-line compact-checkbox">
+            <input checked={copiarHorarios} onChange={(event) => setCopiarHorarios(event.target.checked)} type="checkbox" />
+            Horarios
+          </label>
+          <button className="primary" disabled={aproveitando || !origem || !destino || origem === destino} onClick={aproveitarDados} type="button">
+            <RefreshCw size={16} /> Aproveitar dados
+          </button>
+        </div>
+      </section>
+
+      <section className="panel wide-panel">
+        <div className="panel-title">
+          <CalendarDays size={18} />
+          <h2>Periodos cadastrados</h2>
+        </div>
+        {periodosOrdenados.length === 0 ? (
+          <Empty text="Nenhum periodo cadastrado." />
+        ) : (
+          <div className="assignment-group-list">
+            {periodosOrdenados.map((periodo) => (
+              <article className="assignment-group" key={periodo.id}>
+                <div className="assignment-group-header period-row-static">
+                  <div>
+                    <strong>{periodo.codigo}</strong>
+                    <span>{periodo.descricao || "Sem descricao"}</span>
+                  </div>
+                  <div className="row-actions">
+                    {periodo.ativo ? (
+                      <span className="filter-count">Ativo</span>
+                    ) : (
+                      <button className="mini-button" onClick={() => ativarPeriodo(periodo)} type="button">Ativar</button>
+                    )}
+                    <button className="mini-button danger" onClick={() => onDelete(`periodos-letivos/${periodo.id}`)} type="button">Excluir</button>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+    </>
+  );
+}
+
 function UsuariosView({ onStatus }: { onStatus: (status: string) => void }) {
   const [usuarios, setUsuarios] = useState<UsuarioSistema[]>([]);
   const [loading, setLoading] = useState(false);
@@ -1141,12 +1367,23 @@ function MatrizCurricularView({
   const [semestreFiltro, setSemestreFiltro] = useState("todos");
   const [versaoFiltro, setVersaoFiltro] = useState("todos");
   const [query, setQuery] = useState("");
+  const [disciplinaBusca, setDisciplinaBusca] = useState("");
+  const [disciplinaBaseFiltro, setDisciplinaBaseFiltro] = useState("todas");
   const [disciplinasSelecionadas, setDisciplinasSelecionadas] = useState<number[]>([]);
   const [aulasPadrao, setAulasPadrao] = useState("2");
   const [aulasPorDisciplina, setAulasPorDisciplina] = useState<Record<number, string>>({});
 
   const versoes = Array.from(new Set(matrizCurricular.map((item) => item.versao))).sort();
   const disciplinasOrdenadas = [...disciplinas].sort((a, b) => a.nome.localeCompare(b.nome));
+  const disciplinasVisiveis = disciplinasOrdenadas.filter((disciplina) => {
+    const matchBusca = [disciplina.nome, labelBase(disciplina.base_curricular)]
+      .join(" ")
+      .toLowerCase()
+      .includes(disciplinaBusca.trim().toLowerCase());
+    const matchBase =
+      disciplinaBaseFiltro === "todas" || disciplina.base_curricular === disciplinaBaseFiltro;
+    return matchBusca && matchBase;
+  });
   const busca = query.trim().toLowerCase();
   const itensFiltrados = matrizCurricular.filter((item) => {
     const texto = [
@@ -1235,39 +1472,68 @@ function MatrizCurricularView({
               />
             </div>
             <div className="multi-select-box">
+              <div className="search-field matrix-discipline-search">
+                <Search size={18} />
+                <input
+                  aria-label="Buscar disciplina para matriz"
+                  onChange={(event) => setDisciplinaBusca(event.target.value)}
+                  placeholder="Buscar disciplina"
+                  value={disciplinaBusca}
+                />
+              </div>
+              <select
+                aria-label="Filtrar base da disciplina"
+                onChange={(event) => setDisciplinaBaseFiltro(event.target.value)}
+                value={disciplinaBaseFiltro}
+              >
+                <option value="todas">Todas as bases</option>
+                <option value="comum">Base comum</option>
+                <option value="tecnica">Base tecnica</option>
+              </select>
               <div className="multi-select-actions">
-                <span>{disciplinasSelecionadas.length} disciplinas marcadas</span>
-                <button type="button" onClick={() => setDisciplinasSelecionadas(disciplinasOrdenadas.map((disciplina) => disciplina.id))}>
-                  Todas
+                <span>{disciplinasSelecionadas.length} marcadas · {disciplinasVisiveis.length} visiveis</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDisciplinasSelecionadas((atuais) =>
+                      Array.from(new Set([...atuais, ...disciplinasVisiveis.map((disciplina) => disciplina.id)]))
+                    )
+                  }
+                >
+                  Marcar visiveis
                 </button>
                 <button type="button" onClick={() => setDisciplinasSelecionadas([])}>
                   Limpar
                 </button>
               </div>
               <div className="disciplina-check-grid">
-                {disciplinasOrdenadas.map((disciplina) => (
-                  <div className="disciplina-check" key={disciplina.id}>
-                    <label className="turma-check-name">
+                {disciplinasVisiveis.length === 0 ? (
+                  <Empty text="Nenhuma disciplina encontrada." />
+                ) : (
+                  disciplinasVisiveis.map((disciplina) => (
+                    <div className="disciplina-check" key={disciplina.id}>
+                      <label className="turma-check-name">
+                        <input
+                          checked={disciplinasSelecionadas.includes(disciplina.id)}
+                          onChange={() => toggleDisciplinaMatriz(disciplina.id)}
+                          type="checkbox"
+                        />
+                        <span>{disciplina.nome} - {labelBase(disciplina.base_curricular)}</span>
+                      </label>
                       <input
-                        checked={disciplinasSelecionadas.includes(disciplina.id)}
-                        onChange={() => toggleDisciplinaMatriz(disciplina.id)}
-                        type="checkbox"
+                        aria-label={`Aulas semanais de ${disciplina.nome}`}
+                        disabled={!disciplinasSelecionadas.includes(disciplina.id)}
+                        min="1"
+                        onChange={(event) =>
+                          setAulasPorDisciplina((atuais) => ({ ...atuais, [disciplina.id]: event.target.value }))
+                        }
+                        required={disciplinasSelecionadas.includes(disciplina.id)}
+                        type="number"
+                        value={aulasDaDisciplina(disciplina.id)}
                       />
-                      <span>{disciplina.nome} - {labelBase(disciplina.base_curricular)}</span>
-                    </label>
-                    <input
-                      aria-label={`Aulas semanais de ${disciplina.nome}`}
-                      disabled={!disciplinasSelecionadas.includes(disciplina.id)}
-                      min="1"
-                      onChange={(event) =>
-                        setAulasPorDisciplina((atuais) => ({ ...atuais, [disciplina.id]: event.target.value }))
-                      }
-                      required={disciplinasSelecionadas.includes(disciplina.id)}
-                      type="number"
-                      value={aulasDaDisciplina(disciplina.id)}
-                    />
-                  </div>
-                ))}
+                    </div>
+                  ))
+                )}
               </div>
             </div>
             <input name="versao" placeholder="Versao da matriz, ex: Nova 2026 ou Antiga" defaultValue="Nova 2026" />
@@ -1373,17 +1639,21 @@ function MatrizCurricularView({
 
 function AtividadesView({
   atividades,
+  periodosLetivos,
   professores,
   onDelete,
   onEdit,
   onSubmit,
 }: {
   atividades: AtividadeForaSala[];
+  periodosLetivos: string[];
   professores: Professor[];
   onDelete: DeleteHandler;
   onEdit: (editing: EditingState) => void;
   onSubmit: SubmitHandler;
 }) {
+  const [periodoLetivo, setPeriodoLetivo] = useState(periodoLetivoPadrao(periodosLetivos));
+  const semestre = semestreDoPeriodo(periodoLetivo);
   const totalPorProfessor = atividades.reduce<Record<number, number>>((mapa, atividade) => {
     mapa[atividade.professor_id] = (mapa[atividade.professor_id] ?? 0) + atividade.aulas_semanais;
     return mapa;
@@ -1402,7 +1672,8 @@ function AtividadesView({
                 professor_id: Number(data.get("professor_id")),
                 tipo: data.get("tipo"),
                 aulas_semanais: Number(data.get("aulas_semanais")),
-                semestre: Number(data.get("semestre")),
+                periodo_letivo: periodoLetivo,
+                semestre: Number(semestre),
                 observacoes: data.get("observacoes") || null,
               });
             }}
@@ -1420,9 +1691,10 @@ function AtividadesView({
             </select>
             <div className="inline-fields">
               <input name="aulas_semanais" min="1" placeholder="Aulas semanais" required type="number" />
-              <select name="semestre" defaultValue="1">
-                <option value="1">1o semestre</option>
-                <option value="2">2o semestre</option>
+              <select name="periodo_letivo" onChange={(event) => setPeriodoLetivo(event.target.value)} value={periodoLetivo}>
+                {periodosLetivos.map((periodo) => (
+                  <option key={periodo} value={periodo}>Periodo {periodo}</option>
+                ))}
               </select>
             </div>
             <input name="observacoes" placeholder="Observacoes, turma PPDT, dia desejado..." />
@@ -1468,7 +1740,7 @@ function AtividadesView({
               <span>Professor</span>
               <span>Atividade</span>
               <span>Aulas</span>
-              <span>Semestre</span>
+              <span>Periodo</span>
               <span>Observacoes</span>
               <span>Acoes</span>
             </div>
@@ -1477,7 +1749,7 @@ function AtividadesView({
                 <span>{atividade.professor_nome}</span>
                 <span>{labelTipoAtividade(atividade.tipo)}</span>
                 <span>{atividade.aulas_semanais}</span>
-                <span>{atividade.semestre}</span>
+                <span>{periodoDaEntidade(atividade)}</span>
                 <span>{atividade.observacoes || "-"}</span>
                 <span>
                   <RowActions
@@ -1494,13 +1766,24 @@ function AtividadesView({
   );
 }
 
-function TurmaGradeView({ turmas, atribuicoes, horarios }: { turmas: Turma[]; atribuicoes: Atribuicao[]; horarios: HorarioSalvo[] }) {
+function TurmaGradeView({
+  turmas,
+  atribuicoes,
+  horarios,
+  periodosLetivos,
+}: {
+  turmas: Turma[];
+  atribuicoes: Atribuicao[];
+  horarios: HorarioSalvo[];
+  periodosLetivos: string[];
+}) {
   const [turmaId, setTurmaId] = useState("");
-  const [semestre, setSemestre] = useState("1");
+  const [periodoLetivo, setPeriodoLetivo] = useState(periodoLetivoPadrao(periodosLetivos));
   const [grade, setGrade] = useState<Record<string, Atribuicao>>({});
   const [horarioAtual, setHorarioAtual] = useState<HorarioSalvo | null>(null);
+  const semestre = semestreDoPeriodo(periodoLetivo);
   const turmaSelecionada = turmas.find((turma) => String(turma.id) === turmaId);
-  const cargasDaTurma = atribuicoes.filter((item) => String(item.turma_id) === turmaId && String(item.semestre) === semestre);
+  const cargasDaTurma = atribuicoes.filter((item) => String(item.turma_id) === turmaId && periodoDaEntidade(item) === periodoLetivo);
   const totalAulas = cargasDaTurma.reduce((total, item) => total + item.aulas_semanais, 0);
   const aulasAlocadas = Object.keys(grade).length;
 
@@ -1520,7 +1803,7 @@ function TurmaGradeView({ turmas, atribuicoes, horarios }: { turmas: Turma[]; at
 
     // Procura um horário que tenha aulas desta turma neste semestre
     const horario = horarios.find(
-      (h) => String(h.semestre) === semestre && Object.keys(h.grade).some((key) => key.startsWith(`${turmaId}-`))
+      (h) => periodoDaEntidade(h) === periodoLetivo && Object.keys(h.grade).some((key) => key.startsWith(`${turmaId}-`))
     );
 
     if (!horario) {
@@ -1544,7 +1827,7 @@ function TurmaGradeView({ turmas, atribuicoes, horarios }: { turmas: Turma[]; at
     }, {});
 
     setGrade(gradeRecuperada);
-  }, [turmaId, semestre, horarios, atribuicoes]);
+  }, [turmaId, periodoLetivo, horarios, atribuicoes]);
 
   if (turmas.length === 0) {
     return <EmptyState title="Nenhuma turma cadastrada" text="Cadastre turmas e cargas horarias antes de montar a grade." />;
@@ -1558,9 +1841,10 @@ function TurmaGradeView({ turmas, atribuicoes, horarios }: { turmas: Turma[]; at
             <option key={turma.id} value={turma.id}>{turma.ano}{turma.curso_sigla} - {turma.nome}</option>
           ))}
         </select>
-        <select aria-label="Selecionar semestre" onChange={(event) => setSemestre(event.target.value)} value={semestre}>
-          <option value="1">1o semestre</option>
-          <option value="2">2o semestre</option>
+        <select aria-label="Selecionar periodo letivo" onChange={(event) => setPeriodoLetivo(event.target.value)} value={periodoLetivo}>
+          {periodosLetivos.map((periodo) => (
+            <option key={periodo} value={periodo}>Periodo {periodo}</option>
+          ))}
         </select>
         {horarioAtual && (
           <span style={{ padding: "8px 12px", background: "#e8f5e9", borderRadius: "4px", fontSize: "14px", color: "#2e7d32" }}>
@@ -1577,6 +1861,7 @@ function TurmaGradeView({ turmas, atribuicoes, horarios }: { turmas: Turma[]; at
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 nome: horarioAtual?.nome || `HORARIO ${turmaSelecionada?.ano}${turmaSelecionada?.curso_sigla} ${turmaSelecionada?.nome}`,
+                periodo_letivo: periodoLetivo,
                 semestre: Number(semestre),
                 grade: gradePayload,
                 fixas: [],
@@ -1593,7 +1878,7 @@ function TurmaGradeView({ turmas, atribuicoes, horarios }: { turmas: Turma[]; at
             const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
-            link.download = `horario-${turmaSelecionada?.ano}${turmaSelecionada?.curso_sigla}-${turmaSelecionada?.nome}-2026-${semestre}.pdf`;
+            link.download = `horario-${turmaSelecionada?.ano}${turmaSelecionada?.curso_sigla}-${turmaSelecionada?.nome}-${periodoLetivo}.pdf`;
             link.click();
             URL.revokeObjectURL(url);
           }}
@@ -1670,13 +1955,15 @@ function GradeView({
   atribuicoes,
   horarios,
   onHorariosChanged,
+  periodosLetivos,
 }: {
   turmas: Turma[];
   atribuicoes: Atribuicao[];
   horarios: HorarioSalvo[];
   onHorariosChanged: () => Promise<void>;
+  periodosLetivos: string[];
 }) {
-  const [semestre, setSemestre] = useState("1");
+  const [periodoLetivo, setPeriodoLetivo] = useState(periodoLetivoPadrao(periodosLetivos));
   const [diaIndex, setDiaIndex] = useState(0);
   const [grade, setGrade] = useState<Record<string, Atribuicao>>({});
   const [fixas, setFixas] = useState<string[]>([]);
@@ -1688,6 +1975,8 @@ function GradeView({
   const [observacoesHorario, setObservacoesHorario] = useState("");
   const [turmaPdfId, setTurmaPdfId] = useState("");
   const [professorPdfId, setProfessorPdfId] = useState("");
+  const semestre = semestreDoPeriodo(periodoLetivo);
+  const horariosDoPeriodo = horarios.filter((horario) => periodoDaEntidade(horario) === periodoLetivo);
   const diaAtual = DIAS_SEMANA[diaIndex];
   const turmasOrdenadas = [...turmas].sort((a, b) => {
     if (a.ano !== b.ano) return a.ano - b.ano;
@@ -1704,17 +1993,32 @@ function GradeView({
   // Filtra apenas as cargas que ainda têm "slots" disponíveis
   const cargasDaCelula = celulaSelecionada
     ? atribuicoes
-        .filter((item) => item.turma_id === celulaSelecionada.turmaId && String(item.semestre) === semestre)
+        .filter((item) => item.turma_id === celulaSelecionada.turmaId && periodoDaEntidade(item) === periodoLetivo)
         .filter((item) => (usoAtribuicoes[item.id] ?? 0) < item.aulas_semanais)
     : [];
   
   const conflitos = detectarConflitos(grade);
-  const validacoes = validarGrade(grade, atribuicoes, semestre);
+  const validacoes = validarGrade(grade, atribuicoes, periodoLetivo);
   const aulasFixas = fixas.length;
   const aulasAlocadas = Object.keys(grade).length;
   const turmasEmEstagio = turmasOrdenadas.filter((turma) => turma.semestre_estagio === Number(semestre));
-  const nomeJaExiste = !!nomeHorario.trim() && horarios.some((item) => item.nome.trim().toLowerCase() === nomeHorario.trim().toLowerCase() && String(item.id) !== horarioSelecionadoId);
+  const nomeJaExiste = !!nomeHorario.trim() && horariosDoPeriodo.some((item) =>
+    item.nome.trim().toLowerCase() === nomeHorario.trim().toLowerCase() &&
+    periodoDaEntidade(item) === periodoLetivo &&
+    String(item.id) !== horarioSelecionadoId
+  );
   const salvarLabel = horarioSelecionadoId ? "Salvar alteracoes" : nomeJaExiste ? "Atualizar existente" : "Salvar novo";
+
+  useEffect(() => {
+    if (!horarioSelecionadoId) return;
+    const horarioSelecionado = horarios.find((horario) => String(horario.id) === horarioSelecionadoId);
+    if (horarioSelecionado && periodoDaEntidade(horarioSelecionado) !== periodoLetivo) {
+      setHorarioSelecionadoId("");
+      setNomeHorario("");
+      setStatusHorario("rascunho");
+      setObservacoesHorario("");
+    }
+  }, [horarioSelecionadoId, horarios, periodoLetivo]);
 
   if (turmas.length === 0) {
     return <EmptyState title="Nenhuma turma cadastrada" text="Cadastre turmas antes de visualizar o horario geral." />;
@@ -1734,25 +2038,61 @@ function GradeView({
         total[atribuicao.id] = (total[atribuicao.id] ?? 0) + 1;
         return total;
       }, {});
-      const fila = atribuicoes
-        .filter((item) => item.turma_id === turma.id && String(item.semestre) === semestre)
-        .flatMap((atribuicao) => {
-          const restantes = Math.max(atribuicao.aulas_semanais - (fixasPorAtribuicao[atribuicao.id] ?? 0), 0);
-          return Array.from({ length: restantes }, () => atribuicao);
-        });
+      const pendencias = atribuicoes
+        .filter((item) => item.turma_id === turma.id && periodoDaEntidade(item) === periodoLetivo)
+        .map((atribuicao) => ({
+          atribuicao,
+          restantes: Math.max(atribuicao.aulas_semanais - (fixasPorAtribuicao[atribuicao.id] ?? 0), 0),
+        }))
+        .filter((item) => item.restantes > 0);
 
-      for (const periodo of PERIODOS) {
+      const podeAlocar = (atribuicao: Atribuicao, dia: string, periodo: number) => {
+        const key = generalSlotKey(turma.id, dia, periodo);
+        return (
+          !proximaGrade[key] &&
+          !turmaEmEstagio(turma, semestre, periodo) &&
+          !professorOcupado(proximaGrade, atribuicao, dia, periodo, key)
+        );
+      };
+
+      const alocarSimples = (atribuicao: Atribuicao) => {
+        for (const periodo of PERIODOS) {
+          for (const dia of DIAS_SEMANA) {
+            if (!podeAlocar(atribuicao, dia, periodo)) continue;
+            proximaGrade[generalSlotKey(turma.id, dia, periodo)] = atribuicao;
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const alocarDupla = (atribuicao: Atribuicao) => {
         for (const dia of DIAS_SEMANA) {
-          const key = generalSlotKey(turma.id, dia, periodo);
-          if (proximaGrade[key]) continue;
-          if (turmaEmEstagio(turma, semestre, periodo)) continue;
-          const indiceCompativel = fila.findIndex((atribuicao) => !professorOcupado(proximaGrade, atribuicao, dia, periodo, key));
-          if (indiceCompativel === -1) continue;
-          const [atribuicao] = fila.splice(indiceCompativel, 1);
-          proximaGrade[key] = atribuicao;
+          for (const periodo of PERIODOS) {
+            const proximoPeriodo = periodo + 1;
+            if (!PERIODOS.includes(proximoPeriodo)) continue;
+            if (!podeAlocar(atribuicao, dia, periodo) || !podeAlocar(atribuicao, dia, proximoPeriodo)) continue;
+            proximaGrade[generalSlotKey(turma.id, dia, periodo)] = atribuicao;
+            proximaGrade[generalSlotKey(turma.id, dia, proximoPeriodo)] = atribuicao;
+            return true;
+          }
+        }
+        return false;
+      };
+
+      for (const item of pendencias.filter((pendencia) => pendencia.atribuicao.prefere_aula_dupla)) {
+        while (item.restantes >= 2 && alocarDupla(item.atribuicao)) {
+          item.restantes -= 2;
         }
       }
-      pendentes += fila.length;
+
+      for (const item of pendencias) {
+        while (item.restantes > 0 && alocarSimples(item.atribuicao)) {
+          item.restantes -= 1;
+        }
+      }
+
+      pendentes += pendencias.reduce((total, item) => total + item.restantes, 0);
     }
 
     setGrade(proximaGrade);
@@ -1825,8 +2165,9 @@ function GradeView({
     
     // Senão, procura por nome (mas só se não for o mesmo que está aberto)
     if (!horarioAlvo && nomeJaExiste) {
-      horarioAlvo = horarios.find((item) => 
+      horarioAlvo = horariosDoPeriodo.find((item) => 
         item.nome.trim().toLowerCase() === nome.toLowerCase() && 
+        periodoDaEntidade(item) === periodoLetivo &&
         String(item.id) !== horarioSelecionadoId
       );
     }
@@ -1839,6 +2180,7 @@ function GradeView({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         nome,
+        periodo_letivo: periodoLetivo,
         semestre: Number(semestre),
         grade: gradePayload,
         fixas,
@@ -1871,7 +2213,8 @@ function GradeView({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        nome: nomeHorario || `HORARIO ESCOLAR 2026.${semestre}`,
+        nome: nomeHorario || `HORARIO ESCOLAR ${periodoLetivo}`,
+        periodo_letivo: periodoLetivo,
         semestre: Number(semestre),
         grade: gradePayload,
         fixas,
@@ -1887,7 +2230,7 @@ function GradeView({
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `horario-geral-2026-${semestre}.pdf`;
+    link.download = `horario-geral-${periodoLetivo}.pdf`;
     link.click();
     URL.revokeObjectURL(url);
     setMensagemGrade("PDF do horario geral gerado.");
@@ -1898,7 +2241,7 @@ function GradeView({
       setMensagemGrade("Selecione uma turma para gerar o PDF.");
       return;
     }
-    await baixarPdfEspecifico("turma", { turma_id: Number(turmaPdfId) }, `horario-turma-${turmaPdfId}-2026-${semestre}.pdf`);
+    await baixarPdfEspecifico("turma", { turma_id: Number(turmaPdfId) }, `horario-turma-${turmaPdfId}-${periodoLetivo}.pdf`);
   }
 
   async function gerarPdfProfessor() {
@@ -1906,7 +2249,7 @@ function GradeView({
       setMensagemGrade("Selecione um professor para gerar o PDF.");
       return;
     }
-    await baixarPdfEspecifico("professor", { professor_id: Number(professorPdfId) }, `horario-professor-${professorPdfId}-2026-${semestre}.pdf`);
+    await baixarPdfEspecifico("professor", { professor_id: Number(professorPdfId) }, `horario-professor-${professorPdfId}-${periodoLetivo}.pdf`);
   }
 
   async function baixarPdfEspecifico(tipo: "turma" | "professor", extra: Record<string, number>, filename: string) {
@@ -1915,7 +2258,8 @@ function GradeView({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        nome: nomeHorario || `HORARIO ESCOLAR 2026.${semestre}`,
+        nome: nomeHorario || `HORARIO ESCOLAR ${periodoLetivo}`,
+        periodo_letivo: periodoLetivo,
         semestre: Number(semestre),
         grade: gradePayload,
         fixas,
@@ -1956,7 +2300,7 @@ function GradeView({
       return mapa;
     }, {});
 
-    setSemestre(String(horario.semestre));
+    setPeriodoLetivo(periodoDaEntidade(horario));
     setGrade(gradeRecuperada);
     setFixas(horario.fixas);
     setNomeHorario(horario.nome);
@@ -2004,13 +2348,14 @@ function GradeView({
         <button className="secondary icon-button" onClick={() => navegar(1)} title="Proximo dia" type="button">
           <ChevronRight size={18} />
         </button>
-        <select aria-label="Selecionar semestre" onChange={(event) => setSemestre(event.target.value)} value={semestre}>
-          <option value="1">1o semestre</option>
-          <option value="2">2o semestre</option>
+        <select aria-label="Selecionar periodo letivo" onChange={(event) => setPeriodoLetivo(event.target.value)} value={periodoLetivo}>
+          {periodosLetivos.map((periodo) => (
+            <option key={periodo} value={periodo}>Periodo {periodo}</option>
+          ))}
         </select>
         <select aria-label="Abrir horario salvo" onChange={(event) => carregarHorario(event.target.value)} value={horarioSelecionadoId}>
           <option value="">Abrir horario salvo</option>
-          {horarios.map((horario) => (
+          {horariosDoPeriodo.map((horario) => (
             <option key={horario.id} value={horario.id}>{horario.nome} ({horario.status})</option>
           ))}
         </select>
@@ -2054,7 +2399,7 @@ function GradeView({
         }} type="button">
           <Trash2 size={16} /> Limpar
         </button>
-        <button className="secondary" disabled={Object.keys(grade).length === 0} onClick={() => exportarGradeCsv(grade, turmasOrdenadas, semestre)} type="button">
+        <button className="secondary" disabled={Object.keys(grade).length === 0} onClick={() => exportarGradeCsv(grade, turmasOrdenadas, periodoLetivo)} type="button">
           Exportar CSV
         </button>
         <button className="secondary" onClick={gerarPdfHorario} type="button">
@@ -2069,7 +2414,7 @@ function GradeView({
           placeholder="Observacoes do horario salvo"
           value={observacoesHorario}
         />
-        <span className="filter-count">{horarios.length} modelos salvos</span>
+        <span className="filter-count">{horariosDoPeriodo.length} modelos salvos em {periodoLetivo}</span>
       </section>
 
       <section className="filter-panel">
@@ -2082,7 +2427,7 @@ function GradeView({
         <button className="secondary" onClick={gerarPdfTurma} type="button">PDF da turma</button>
         <select aria-label="Selecionar professor para PDF" onChange={(event) => setProfessorPdfId(event.target.value)} value={professorPdfId}>
           <option value="">Professor para PDF</option>
-          {Array.from(new Map(atribuicoes.filter((item) => !professorIndefinido(item)).map((item) => [item.professor_id, item.professor_nome])).entries())
+          {Array.from(new Map(atribuicoes.filter((item) => periodoDaEntidade(item) === periodoLetivo && !professorIndefinido(item)).map((item) => [item.professor_id, item.professor_nome])).entries())
             .sort((a, b) => a[1].localeCompare(b[1]))
             .map(([id, nome]) => (
               <option key={id} value={id}>{nome}</option>
@@ -2095,7 +2440,7 @@ function GradeView({
 
       <section className="panel general-panel">
         <div className="general-title">
-          <span>Horario Escolar 2026.{semestre}</span>
+          <span>Horario Escolar {periodoLetivo}</span>
           <h2>{diaAtual}</h2>
         </div>
         <div className="general-grid" style={{ gridTemplateColumns: `72px repeat(${turmasOrdenadas.length}, minmax(118px, 1fr))` }}>
@@ -2381,14 +2726,17 @@ function AtribuicoesTable({
   atribuicoes,
   onDelete,
   onEdit,
+  periodosLetivos,
 }: {
   atribuicoes: Atribuicao[];
   onDelete: DeleteHandler;
   onEdit: (editing: EditingState) => void;
+  periodosLetivos: string[];
 }) {
   const [query, setQuery] = useState("");
-  const [semestre, setSemestre] = useState("todos");
+  const [periodoLetivo, setPeriodoLetivo] = useState("todos");
   const [aulas, setAulas] = useState("todas");
+  const [professoresAbertos, setProfessoresAbertos] = useState<string[]>([]);
 
   const busca = query.trim().toLowerCase();
   const atribuicoesFiltradas = atribuicoes.filter((atribuicao) => {
@@ -2397,18 +2745,30 @@ function AtribuicoesTable({
       atribuicao.disciplina_nome,
       atribuicao.turma_nome,
       atribuicao.aulas_semanais,
-      atribuicao.semestre,
+      periodoDaEntidade(atribuicao),
     ].join(" ").toLowerCase();
     const matchBusca = texto.includes(busca);
-    const matchSemestre = semestre === "todos" || String(atribuicao.semestre) === semestre;
+    const matchPeriodo = periodoLetivo === "todos" || periodoDaEntidade(atribuicao) === periodoLetivo;
     const matchAulas =
       aulas === "todas" ||
       (aulas === "1" && atribuicao.aulas_semanais === 1) ||
       (aulas === "2" && atribuicao.aulas_semanais === 2) ||
       (aulas === "3_ou_mais" && atribuicao.aulas_semanais >= 3);
 
-    return matchBusca && matchSemestre && matchAulas;
+    return matchBusca && matchPeriodo && matchAulas;
   });
+  const gruposPorProfessor = atribuicoesFiltradas.reduce<Record<string, Atribuicao[]>>((grupos, atribuicao) => {
+    const professor = labelProfessorAtribuicao(atribuicao);
+    grupos[professor] = [...(grupos[professor] ?? []), atribuicao];
+    return grupos;
+  }, {});
+  const professoresAgrupados = Object.entries(gruposPorProfessor).sort(([a], [b]) => a.localeCompare(b));
+
+  function toggleProfessor(nome: string) {
+    setProfessoresAbertos((atuais) =>
+      atuais.includes(nome) ? atuais.filter((item) => item !== nome) : [...atuais, nome]
+    );
+  }
 
   return (
     <section className="panel wide-panel">
@@ -2430,10 +2790,11 @@ function AtribuicoesTable({
                 value={query}
               />
             </div>
-            <select aria-label="Filtrar semestre" onChange={(event) => setSemestre(event.target.value)} value={semestre}>
-              <option value="todos">Todos os semestres</option>
-              <option value="1">1o semestre</option>
-              <option value="2">2o semestre</option>
+            <select aria-label="Filtrar periodo letivo" onChange={(event) => setPeriodoLetivo(event.target.value)} value={periodoLetivo}>
+              <option value="todos">Todos os periodos</option>
+              {periodosLetivos.map((periodo) => (
+                <option key={periodo} value={periodo}>Periodo {periodo}</option>
+              ))}
             </select>
             <select aria-label="Filtrar aulas" onChange={(event) => setAulas(event.target.value)} value={aulas}>
               <option value="todas">Todas as cargas</option>
@@ -2447,32 +2808,39 @@ function AtribuicoesTable({
           {atribuicoesFiltradas.length === 0 ? (
             <Empty text="Nenhuma carga encontrada com esses filtros." />
           ) : (
-            <div className="table-scroll">
-              <div className="table">
-                <div className="table-head">
-                  <span>Professor</span>
-                  <span>Disciplina</span>
-                  <span>Turma</span>
-                  <span>Aulas</span>
-                  <span>Semestre</span>
-                  <span>Acoes</span>
-                </div>
-                {atribuicoesFiltradas.map((atribuicao) => (
-                  <div className="table-row" key={atribuicao.id}>
-                    <span>{labelProfessorAtribuicao(atribuicao)}</span>
-                    <span>{atribuicao.disciplina_nome}</span>
-                    <span>{atribuicao.turma_nome}</span>
-                    <span>{atribuicao.aulas_semanais}</span>
-                    <span>{atribuicao.semestre}</span>
-                    <span>
-                      <RowActions
-                        onDelete={() => onDelete(`atribuicoes/${atribuicao.id}`)}
-                        onEdit={() => onEdit({ type: "atribuicao", item: atribuicao })}
-                      />
-                    </span>
-                  </div>
-                ))}
-              </div>
+            <div className="assignment-group-list">
+              {professoresAgrupados.map(([professor, itens]) => {
+                const aberto = professoresAbertos.includes(professor);
+                const totalAulas = itens.reduce((total, item) => total + item.aulas_semanais, 0);
+                const turmasAtendidas = new Set(itens.map((item) => item.turma_id)).size;
+                return (
+                  <article className="assignment-group" key={professor}>
+                    <button className="assignment-group-header" onClick={() => toggleProfessor(professor)} type="button">
+                      <div>
+                        <strong>{professor}</strong>
+                        <span>{itens.length} cargas · {turmasAtendidas} turmas</span>
+                      </div>
+                      <b>{totalAulas} aulas</b>
+                    </button>
+                    {aberto && (
+                      <div className="assignment-group-body">
+                        {itens.map((atribuicao) => (
+                          <div className="assignment-group-row" key={atribuicao.id}>
+                            <div>
+                              <strong>{atribuicao.disciplina_nome}</strong>
+                              <span>{atribuicao.turma_nome} · {atribuicao.aulas_semanais} aula{atribuicao.aulas_semanais !== 1 ? "s" : ""} · {periodoDaEntidade(atribuicao)}</span>
+                            </div>
+                            <RowActions
+                              onDelete={() => onDelete(`atribuicoes/${atribuicao.id}`)}
+                              onEdit={() => onEdit({ type: "atribuicao", item: atribuicao })}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
             </div>
           )}
         </>
@@ -2517,6 +2885,8 @@ function Summary({
 }
 
 function ProfessorForm({ onSubmit }: { onSubmit: SubmitHandler }) {
+  const [tipoSelecionado, setTipoSelecionado] = useState("base_tecnica");
+
   return (
     <FormPanel title="Professor" icon={<UserRound size={18} />}>
       <form
@@ -2526,13 +2896,13 @@ function ProfessorForm({ onSubmit }: { onSubmit: SubmitHandler }) {
           const data = new FormData(form);
           onSubmit("professores", form, {
             nome: data.get("nome"),
-            tipo: data.get("tipo"),
+            tipo: tipoSelecionado,
             observacoes: data.get("observacoes") || null,
           });
         }}
       >
         <input name="nome" placeholder="Nome do professor" required />
-        <select name="tipo" defaultValue="base_tecnica">
+        <select name="tipo" onChange={(event) => setTipoSelecionado(event.target.value)} value={tipoSelecionado}>
           <option value="base_tecnica">Base tecnica / horista</option>
           <option value="base_comum">Base comum</option>
         </select>
@@ -2544,6 +2914,8 @@ function ProfessorForm({ onSubmit }: { onSubmit: SubmitHandler }) {
 }
 
 function DisciplinaForm({ onSubmit }: { onSubmit: SubmitHandler }) {
+  const [baseSelecionada, setBaseSelecionada] = useState("tecnica");
+
   return (
     <FormPanel title="Disciplina" icon={<GraduationCap size={18} />}>
       <form
@@ -2553,12 +2925,16 @@ function DisciplinaForm({ onSubmit }: { onSubmit: SubmitHandler }) {
           const data = new FormData(form);
           onSubmit("disciplinas", form, {
             nome: data.get("nome"),
-            base_curricular: data.get("base_curricular"),
+            base_curricular: baseSelecionada,
           });
         }}
       >
         <input name="nome" placeholder="Nome da disciplina" required />
-        <select name="base_curricular" defaultValue="tecnica">
+        <select
+          name="base_curricular"
+          onChange={(event) => setBaseSelecionada(event.target.value)}
+          value={baseSelecionada}
+        >
           <option value="tecnica">Base tecnica</option>
           <option value="comum">Base comum</option>
         </select>
@@ -2623,12 +2999,14 @@ function AtribuicaoForm({
   professores,
   disciplinas,
   matrizCurricular,
+  periodosLetivos,
   turmas,
   onSubmit,
 }: {
   professores: Professor[];
   disciplinas: Disciplina[];
   matrizCurricular: MatrizCurricularItem[];
+  periodosLetivos: string[];
   turmas: Turma[];
   onSubmit: SubmitHandler;
 }) {
@@ -2637,9 +3015,10 @@ function AtribuicaoForm({
   const [disciplinaSelecionada, setDisciplinaSelecionada] = useState("");
   const [turmaSelecionada, setTurmaSelecionada] = useState("");
   const [aulasSemana, setAulasSemana] = useState("2");
-  const [semestreSelecionado, setSemestreSelecionado] = useState("1");
+  const [periodoLetivoSelecionado, setPeriodoLetivoSelecionado] = useState(periodoLetivoPadrao(periodosLetivos));
   const [turmasSelecionadas, setTurmasSelecionadas] = useState<number[]>([]);
   const [aulasPorTurma, setAulasPorTurma] = useState<Record<number, string>>({});
+  const semestreSelecionado = semestreDoPeriodo(periodoLetivoSelecionado);
 
   const turmasOrdenadas = [...turmas].sort((a, b) => {
     if (a.ano !== b.ano) return a.ano - b.ano;
@@ -2689,6 +3068,7 @@ function AtribuicaoForm({
             professor_id: Number(professorSelecionado),
             disciplina_id: Number(disciplinaSelecionada),
             aulas_semanais: Number(aulasSemana),
+            periodo_letivo: periodoLetivoSelecionado,
             semestre: Number(semestreSelecionado),
             prefere_aula_dupla: data.get("prefere_aula_dupla") === "on",
             observacoes: data.get("observacoes") || null,
@@ -2813,12 +3193,13 @@ function AtribuicaoForm({
             value={aulasSemana}
           />
           <select
-            name="semestre"
-            onChange={(event) => setSemestreSelecionado(event.target.value)}
-            value={semestreSelecionado}
+            name="periodo_letivo"
+            onChange={(event) => setPeriodoLetivoSelecionado(event.target.value)}
+            value={periodoLetivoSelecionado}
           >
-            <option value="1">1o semestre</option>
-            <option value="2">2o semestre</option>
+            {periodosLetivos.map((periodo) => (
+              <option key={periodo} value={periodo}>Periodo {periodo}</option>
+            ))}
           </select>
         </div>
         {cargaMatrizSelecionada && (
@@ -2852,8 +3233,8 @@ function RowActions({ onDelete, onEdit }: { onDelete: () => void; onEdit: () => 
 
 function NavButton({ active, icon, label, onClick }: { active: boolean; icon: ReactNode; label: string; onClick: () => void }) {
   return (
-    <button className={active ? "active" : ""} onClick={onClick} type="button">
-      {icon} {label}
+    <button className={active ? "active" : ""} onClick={onClick} title={label} type="button">
+      {icon} <span>{label}</span>
     </button>
   );
 }
@@ -2902,6 +3283,7 @@ function EditModal({
   onClose,
   onSave,
   professores,
+  periodosLetivos,
   turmas,
 }: {
   cursos: Curso[];
@@ -2910,6 +3292,7 @@ function EditModal({
   onClose: () => void;
   onSave: (path: string, payload: Record<string, unknown>) => void;
   professores: Professor[];
+  periodosLetivos: string[];
   turmas: Turma[];
 }) {
   const title = {
@@ -3024,12 +3407,14 @@ function EditModal({
             onSubmit={(event) => {
               event.preventDefault();
               const data = new FormData(event.currentTarget);
+              const periodoLetivo = String(data.get("periodo_letivo"));
               onSave(`atribuicoes/${editing.item.id}`, {
                 professor_id: Number(data.get("professor_id")),
                 disciplina_id: Number(data.get("disciplina_id")),
                 turma_id: Number(data.get("turma_id")),
                 aulas_semanais: Number(data.get("aulas_semanais")),
-                semestre: Number(data.get("semestre")),
+                periodo_letivo: periodoLetivo,
+                semestre: Number(semestreDoPeriodo(periodoLetivo)),
                 prefere_aula_dupla: data.get("prefere_aula_dupla") === "on",
                 observacoes: data.get("observacoes") || null,
               });
@@ -3052,9 +3437,10 @@ function EditModal({
             </select>
             <div className="inline-fields">
               <input defaultValue={editing.item.aulas_semanais} min="1" name="aulas_semanais" required type="number" />
-              <select defaultValue={editing.item.semestre} name="semestre">
-                <option value="1">1o semestre</option>
-                <option value="2">2o semestre</option>
+              <select defaultValue={periodoDaEntidade(editing.item)} name="periodo_letivo">
+                {periodosLetivos.map((periodo) => (
+                  <option key={periodo} value={periodo}>Periodo {periodo}</option>
+                ))}
               </select>
             </div>
             <label className="checkbox-line">
@@ -3071,11 +3457,13 @@ function EditModal({
             onSubmit={(event) => {
               event.preventDefault();
               const data = new FormData(event.currentTarget);
+              const periodoLetivo = String(data.get("periodo_letivo"));
               onSave(`atividades/${editing.item.id}`, {
                 professor_id: Number(data.get("professor_id")),
                 tipo: data.get("tipo"),
                 aulas_semanais: Number(data.get("aulas_semanais")),
-                semestre: Number(data.get("semestre")),
+                periodo_letivo: periodoLetivo,
+                semestre: Number(semestreDoPeriodo(periodoLetivo)),
                 observacoes: data.get("observacoes") || null,
               });
             }}
@@ -3092,9 +3480,10 @@ function EditModal({
             </select>
             <div className="inline-fields">
               <input defaultValue={editing.item.aulas_semanais} min="1" name="aulas_semanais" required type="number" />
-              <select defaultValue={editing.item.semestre} name="semestre">
-                <option value="1">1o semestre</option>
-                <option value="2">2o semestre</option>
+              <select defaultValue={periodoDaEntidade(editing.item)} name="periodo_letivo">
+                {periodosLetivos.map((periodo) => (
+                  <option key={periodo} value={periodo}>Periodo {periodo}</option>
+                ))}
               </select>
             </div>
             <input defaultValue={editing.item.observacoes ?? ""} name="observacoes" placeholder="Observacoes" />
@@ -3141,6 +3530,34 @@ function labelBase(base: string) {
 
 function labelTipoAtividade(tipo: string) {
   return tiposAtividade.find((item) => item.value === tipo)?.label ?? tipo;
+}
+
+function codigosPeriodosLetivos(periodos: PeriodoLetivo[]) {
+  const codigos = periodos
+    .slice()
+    .sort((a, b) => {
+      if (a.ativo !== b.ativo) return a.ativo ? -1 : 1;
+      return b.codigo.localeCompare(a.codigo);
+    })
+    .map((periodo) => periodo.codigo);
+  return codigos.length > 0 ? codigos : PERIODOS_LETIVOS_FALLBACK;
+}
+
+function periodoLetivoPadrao(periodosLetivos: string[] = []) {
+  const hoje = new Date();
+  const ano = hoje.getFullYear();
+  const semestre = hoje.getMonth() < 6 ? "1" : "2";
+  const periodoAtual = `${ano}.${semestre}`;
+  if (periodosLetivos.length > 0) return periodosLetivos[0];
+  return PERIODOS_LETIVOS_FALLBACK.includes(periodoAtual) ? periodoAtual : PERIODOS_LETIVOS_FALLBACK[0];
+}
+
+function semestreDoPeriodo(periodoLetivo: string) {
+  return periodoLetivo.endsWith(".2") ? "2" : "1";
+}
+
+function periodoDaEntidade(item: { periodo_letivo?: string | null; semestre: number }) {
+  return item.periodo_letivo || `2026.${item.semestre}`;
 }
 
 function professorIndefinido(atribuicao: Atribuicao) {
@@ -3193,6 +3610,7 @@ function viewTitle(view: View) {
   const titles: Record<View, string> = {
     cadastros: "Cadastros e carga horaria",
     matriz: "Matriz curricular",
+    periodos: "Periodos letivos",
     professores: "Visao por professor",
     disciplinas: "Visao por disciplina",
     turmas: "Visao por turma",
@@ -3209,6 +3627,7 @@ function viewDescription(view: View) {
   const descriptions: Record<View, string> = {
     cadastros: "Registre professores, turmas, disciplinas e as aulas semanais de cada atribuicao.",
     matriz: "Cadastre a ementa por curso, ano, semestre, versao e carga semanal antes de distribuir professores.",
+    periodos: "Cadastre e ative os recortes como 2026.1, 2026.2 e proximos semestres.",
     professores: "Acompanhe carga total, turmas atendidas e componentes de cada professor.",
     disciplinas: "Veja onde cada disciplina aparece e quantas aulas semanais ja foram atribuidas.",
     turmas: "Conferencie a carga semanal de cada turma antes da montagem da grade.",
@@ -3243,14 +3662,14 @@ function detectarConflitos(grade: Record<string, Atribuicao>) {
     .map((itens) => `Choque: ${itens[0]} aparece em ${itens.length} turmas.`);
 }
 
-function validarGrade(grade: Record<string, Atribuicao>, atribuicoes: Atribuicao[], semestre: string) {
+function validarGrade(grade: Record<string, Atribuicao>, atribuicoes: Atribuicao[], periodoLetivo: string) {
   const alocadasPorAtribuicao = Object.values(grade).reduce<Record<number, number>>((total, atribuicao) => {
     total[atribuicao.id] = (total[atribuicao.id] ?? 0) + 1;
     return total;
   }, {});
 
   return atribuicoes
-    .filter((atribuicao) => String(atribuicao.semestre) === semestre)
+    .filter((atribuicao) => periodoDaEntidade(atribuicao) === periodoLetivo)
     .flatMap((atribuicao) => {
       const alocadas = alocadasPorAtribuicao[atribuicao.id] ?? 0;
       if (alocadas === 0) return [];
@@ -3264,15 +3683,15 @@ function validarGrade(grade: Record<string, Atribuicao>, atribuicoes: Atribuicao
     });
 }
 
-function exportarGradeCsv(grade: Record<string, Atribuicao>, turmas: Turma[], semestre: string) {
-  const linhas = [["Semestre", "Dia", "Aula", "Turma", "Disciplina", "Professor", "Fixa/Gerada"]];
+function exportarGradeCsv(grade: Record<string, Atribuicao>, turmas: Turma[], periodoLetivo: string) {
+  const linhas = [["Periodo letivo", "Dia", "Aula", "Turma", "Disciplina", "Professor", "Fixa/Gerada"]];
   for (const dia of DIAS_SEMANA) {
     for (const periodo of PERIODOS) {
       for (const turma of turmas) {
         const atribuicao = grade[generalSlotKey(turma.id, dia, periodo)];
         if (atribuicao) {
           linhas.push([
-            semestre,
+            periodoLetivo,
             dia,
             String(periodo),
             `${turma.ano}${turma.curso_sigla} - ${turma.nome}`,
@@ -3289,13 +3708,13 @@ function exportarGradeCsv(grade: Record<string, Atribuicao>, turmas: Turma[], se
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `horario-semestre-${semestre}.csv`;
+  link.download = `horario-${periodoLetivo}.csv`;
   link.click();
   URL.revokeObjectURL(url);
 }
 
-function gerarSemanaDaTurma(turmaId: number, semestre: string, atribuicoes: Atribuicao[]) {
-  const cargas = atribuicoes.filter((item) => item.turma_id === turmaId && String(item.semestre) === semestre);
+function gerarSemanaDaTurma(turmaId: number, periodoLetivo: string, atribuicoes: Atribuicao[]) {
+  const cargas = atribuicoes.filter((item) => item.turma_id === turmaId && periodoDaEntidade(item) === periodoLetivo);
   const fila = cargas.flatMap((atribuicao) => Array.from({ length: atribuicao.aulas_semanais }, () => atribuicao));
   const grade: Record<string, Atribuicao> = {};
   let index = 0;
@@ -3313,3 +3732,4 @@ function gerarSemanaDaTurma(turmaId: number, semestre: string, atribuicoes: Atri
 }
 
 export default App;
+

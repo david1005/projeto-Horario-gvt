@@ -13,6 +13,7 @@ class Atribuicao(Base):
     turma_id: Mapped[int] = mapped_column(ForeignKey("turmas.id"), nullable=False)
     aulas_semanais: Mapped[int] = mapped_column(Integer, nullable=False)
     prefere_aula_dupla: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    periodo_letivo: Mapped[str] = mapped_column(String(10), default="2026.1", nullable=False)
     semestre: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     observacoes: Mapped[str | None] = mapped_column(String(500))
 
@@ -20,4 +21,3 @@ class Atribuicao(Base):
     disciplina = relationship("Disciplina", back_populates="atribuicoes")
     turma = relationship("Turma", back_populates="atribuicoes")
     aulas_alocadas = relationship("AulaAlocada", back_populates="atribuicao")
-

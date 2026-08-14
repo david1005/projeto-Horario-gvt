@@ -29,6 +29,7 @@ class HorarioSalvo(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     nome: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    periodo_letivo: Mapped[str] = mapped_column(String(10), default="2026.1", nullable=False)
     semestre: Mapped[int] = mapped_column(Integer, nullable=False)
     grade: Mapped[dict] = mapped_column(JSON, nullable=False)
     fixas: Mapped[list] = mapped_column(JSON, nullable=False, default=list)

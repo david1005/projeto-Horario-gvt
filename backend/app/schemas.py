@@ -9,6 +9,35 @@ class CursoRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class PeriodoLetivoCreate(BaseModel):
+    codigo: str = Field(min_length=6, max_length=6)
+    descricao: str | None = Field(default=None, max_length=120)
+    ativo: bool = False
+
+
+class PeriodoLetivoRead(PeriodoLetivoCreate):
+    id: int
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AproveitarPeriodoCreate(BaseModel):
+    origem: str = Field(min_length=6, max_length=6)
+    destino: str = Field(min_length=6, max_length=6)
+    copiar_cargas: bool = True
+    copiar_atividades: bool = True
+    copiar_horarios: bool = False
+
+
+class AproveitarPeriodoRead(BaseModel):
+    cargas_criadas: int
+    cargas_ignoradas: int
+    atividades_criadas: int
+    atividades_ignoradas: int
+    horarios_criados: int
+    horarios_ignorados: int
+
+
 class ProfessorCreate(BaseModel):
     nome: str = Field(min_length=2, max_length=160)
     tipo: str
@@ -89,6 +118,7 @@ class AtribuicaoCreate(BaseModel):
     turma_id: int
     aulas_semanais: int = Field(ge=1, le=45)
     prefere_aula_dupla: bool = False
+    periodo_letivo: str = Field(default="2026.1", min_length=6, max_length=6)
     semestre: int = Field(default=1, ge=1, le=2)
     observacoes: str | None = None
 
@@ -112,6 +142,7 @@ class AtribuicaoLoteCreate(BaseModel):
     turmas: list[AtribuicaoLoteItem] = Field(default_factory=list)
     aulas_semanais: int = Field(ge=1, le=45)
     prefere_aula_dupla: bool = False
+    periodo_letivo: str = Field(default="2026.1", min_length=6, max_length=6)
     semestre: int = Field(default=1, ge=1, le=2)
     observacoes: str | None = None
 
@@ -125,6 +156,7 @@ class AtividadeForaSalaCreate(BaseModel):
     professor_id: int
     tipo: str
     aulas_semanais: int = Field(ge=1, le=45)
+    periodo_letivo: str = Field(default="2026.1", min_length=6, max_length=6)
     semestre: int = Field(default=1, ge=1, le=2)
     observacoes: str | None = None
 
@@ -136,6 +168,7 @@ class AtividadeForaSalaRead(AtividadeForaSalaCreate):
 
 class HorarioSalvoCreate(BaseModel):
     nome: str = Field(min_length=2, max_length=160)
+    periodo_letivo: str = Field(default="2026.1", min_length=6, max_length=6)
     semestre: int = Field(ge=1, le=2)
     grade: dict[str, int]
     fixas: list[str] = []
@@ -146,6 +179,7 @@ class HorarioSalvoCreate(BaseModel):
 class HorarioSalvoRead(BaseModel):
     id: int
     nome: str
+    periodo_letivo: str
     semestre: int
     grade: dict[str, int]
     fixas: list[str]
@@ -156,6 +190,7 @@ class HorarioSalvoRead(BaseModel):
 
 class HorarioPdfRequest(BaseModel):
     nome: str | None = None
+    periodo_letivo: str = Field(default="2026.1", min_length=6, max_length=6)
     semestre: int = Field(ge=1, le=2)
     grade: dict[str, int]
     fixas: list[str] = []

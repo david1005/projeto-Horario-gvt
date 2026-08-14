@@ -9,11 +9,14 @@ from app.models.curso import Curso
 from app.models.disciplina import Disciplina
 from app.models.grade import HorarioSalvo
 from app.models.matriz_curricular import MatrizCurricularItem
+from app.models.periodo_letivo import PeriodoLetivo
 from app.models.professor import Professor
 from app.models.turma import Turma
 from app.schemas import (
     AtividadeForaSalaCreate,
     AtividadeForaSalaRead,
+    AproveitarPeriodoCreate,
+    AproveitarPeriodoRead,
     AtribuicaoCreate,
     AtribuicaoLoteCreate,
     AtribuicaoLoteRead,
@@ -28,6 +31,8 @@ from app.schemas import (
     MatrizCurricularLoteCreate,
     MatrizCurricularLoteRead,
     MatrizCurricularRead,
+    PeriodoLetivoCreate,
+    PeriodoLetivoRead,
     ProfessorCreate,
     ProfessorRead,
     TurmaCreate,
@@ -41,6 +46,203 @@ router = APIRouter(prefix="/cadastros", tags=["cadastros"])
 @router.get("/cursos", response_model=list[CursoRead])
 def listar_cursos(db: Session = Depends(get_db)) -> list[Curso]:
     return db.query(Curso).order_by(Curso.sigla).all()
+
+
+@router.get("/periodos-letivos", response_model=list[PeriodoLetivoRead])
+def listar_periodos_letivos(db: Session = Depends(get_db)) -> list[PeriodoLetivo]:
+    return db.query(PeriodoLetivo).order_by(PeriodoLetivo.codigo.desc()).all()
+
+
+@router.post("/periodos-letivos", response_model=PeriodoLetivoRead, status_code=status.HTTP_201_CREATED)
+def criar_periodo_letivo(payload: PeriodoLetivoCreate, db: Session = Depends(get_db)) -> PeriodoLetivo:
+    _validar_codigo_periodo(payload.codigo)
+    if db.query(PeriodoLetivo).filter(func.lower(PeriodoLetivo.codigo) == payload.codigo.lower()).first():
+        raise HTTPException(status_code=400, detail="Periodo letivo ja cadastrado")
+    if payload.ativo:
+        _desativar_periodos(db)
+    periodo = PeriodoLetivo(**payload.model_dump())
+    db.add(periodo)
+    db.commit()
+    db.refresh(periodo)
+    return periodo
+
+
+@router.put("/periodos-letivos/{periodo_id}", response_model=PeriodoLetivoRead)
+def atualizar_periodo_letivo(periodo_id: int, payload: PeriodoLetivoCreate, db: Session = Depends(get_db)) -> PeriodoLetivo:
+    _validar_codigo_periodo(payload.codigo)
+    periodo = db.get(PeriodoLetivo, periodo_id)
+    if periodo is None:
+        raise HTTPException(status_code=404, detail="Periodo letivo nao encontrado")
+    duplicado = (
+        db.query(PeriodoLetivo)
+        .filter(func.lower(PeriodoLetivo.codigo) == payload.codigo.lower(), PeriodoLetivo.id != periodo_id)
+        .first()
+    )
+    if duplicado:
+        raise HTTPException(status_code=400, detail="Periodo letivo ja cadastrado")
+    if periodo.codigo != payload.codigo and _periodo_em_uso(periodo.codigo, db):
+        raise HTTPException(status_code=400, detail="Periodo em uso nao pode ter o codigo alterado")
+    if payload.ativo:
+        _desativar_periodos(db)
+    periodo.codigo = payload.codigo
+    periodo.descricao = payload.descricao
+    periodo.ativo = payload.ativo
+    db.commit()
+    db.refresh(periodo)
+    return periodo
+
+
+@router.post("/periodos-letivos/{periodo_id}/ativar", response_model=PeriodoLetivoRead)
+def ativar_periodo_letivo(periodo_id: int, db: Session = Depends(get_db)) -> PeriodoLetivo:
+    periodo = db.get(PeriodoLetivo, periodo_id)
+    if periodo is None:
+        raise HTTPException(status_code=404, detail="Periodo letivo nao encontrado")
+    _desativar_periodos(db)
+    periodo.ativo = True
+    db.commit()
+    db.refresh(periodo)
+    return periodo
+
+
+@router.delete("/periodos-letivos/{periodo_id}", status_code=status.HTTP_204_NO_CONTENT)
+def excluir_periodo_letivo(periodo_id: int, db: Session = Depends(get_db)) -> None:
+    periodo = db.get(PeriodoLetivo, periodo_id)
+    if periodo is None:
+        raise HTTPException(status_code=404, detail="Periodo letivo nao encontrado")
+    if _periodo_em_uso(periodo.codigo, db):
+        raise HTTPException(status_code=400, detail="Periodo letivo possui cargas, atividades ou horarios vinculados")
+    db.delete(periodo)
+    db.commit()
+
+
+@router.post("/periodos-letivos/aproveitar", response_model=AproveitarPeriodoRead)
+def aproveitar_periodo_letivo(payload: AproveitarPeriodoCreate, db: Session = Depends(get_db)) -> AproveitarPeriodoRead:
+    _validar_codigo_periodo(payload.origem)
+    _validar_codigo_periodo(payload.destino)
+    if payload.origem == payload.destino:
+        raise HTTPException(status_code=400, detail="Origem e destino devem ser diferentes")
+    if db.query(PeriodoLetivo).filter(PeriodoLetivo.codigo == payload.origem).first() is None:
+        raise HTTPException(status_code=404, detail="Periodo de origem nao encontrado")
+    if db.query(PeriodoLetivo).filter(PeriodoLetivo.codigo == payload.destino).first() is None:
+        raise HTTPException(status_code=404, detail="Periodo de destino nao encontrado")
+
+    resultado = {
+        "cargas_criadas": 0,
+        "cargas_ignoradas": 0,
+        "atividades_criadas": 0,
+        "atividades_ignoradas": 0,
+        "horarios_criados": 0,
+        "horarios_ignorados": 0,
+    }
+    semestre_destino = _semestre_do_periodo(payload.destino)
+    atribuicao_id_map: dict[int, int] = {}
+
+    if payload.copiar_cargas:
+        cargas = db.query(Atribuicao).filter(Atribuicao.periodo_letivo == payload.origem).all()
+        for carga in cargas:
+            existente = _find_atribuicao(
+                carga.professor_id,
+                carga.disciplina_id,
+                carga.turma_id,
+                payload.destino,
+                db,
+            )
+            if existente is not None:
+                atribuicao_id_map[carga.id] = existente.id
+                resultado["cargas_ignoradas"] += 1
+                continue
+            nova_carga = Atribuicao(
+                professor_id=carga.professor_id,
+                disciplina_id=carga.disciplina_id,
+                turma_id=carga.turma_id,
+                aulas_semanais=carga.aulas_semanais,
+                prefere_aula_dupla=carga.prefere_aula_dupla,
+                periodo_letivo=payload.destino,
+                semestre=semestre_destino,
+                observacoes=carga.observacoes,
+            )
+            db.add(nova_carga)
+            db.flush()
+            atribuicao_id_map[carga.id] = nova_carga.id
+            resultado["cargas_criadas"] += 1
+    elif payload.copiar_horarios:
+        cargas = db.query(Atribuicao).filter(Atribuicao.periodo_letivo == payload.origem).all()
+        for carga in cargas:
+            existente = _find_atribuicao(
+                carga.professor_id,
+                carga.disciplina_id,
+                carga.turma_id,
+                payload.destino,
+                db,
+            )
+            if existente is not None:
+                atribuicao_id_map[carga.id] = existente.id
+
+    if payload.copiar_atividades:
+        atividades = db.query(AtividadeForaSala).filter(AtividadeForaSala.periodo_letivo == payload.origem).all()
+        for atividade in atividades:
+            existe_atividade = (
+                db.query(AtividadeForaSala)
+                .filter(
+                    AtividadeForaSala.professor_id == atividade.professor_id,
+                    AtividadeForaSala.tipo == atividade.tipo,
+                    AtividadeForaSala.periodo_letivo == payload.destino,
+                )
+                .first()
+            )
+            if existe_atividade is not None:
+                resultado["atividades_ignoradas"] += 1
+                continue
+            db.add(
+                AtividadeForaSala(
+                    professor_id=atividade.professor_id,
+                    tipo=atividade.tipo,
+                    aulas_semanais=atividade.aulas_semanais,
+                    periodo_letivo=payload.destino,
+                    semestre=semestre_destino,
+                    observacoes=atividade.observacoes,
+                )
+            )
+            resultado["atividades_criadas"] += 1
+
+    if payload.copiar_horarios:
+        horarios = db.query(HorarioSalvo).filter(HorarioSalvo.periodo_letivo == payload.origem).all()
+        for horario in horarios:
+            grade_destino = {
+                slot: atribuicao_id_map[atribuicao_id]
+                for slot, atribuicao_id in horario.grade.items()
+                if atribuicao_id in atribuicao_id_map
+            }
+            if len(grade_destino) != len(horario.grade):
+                resultado["horarios_ignorados"] += 1
+                continue
+            nome_destino = f"{horario.nome} - {payload.destino}"
+            existe_horario = (
+                db.query(HorarioSalvo)
+                .filter(
+                    func.lower(HorarioSalvo.nome) == nome_destino.lower(),
+                    HorarioSalvo.periodo_letivo == payload.destino,
+                )
+                .first()
+            )
+            if existe_horario is not None:
+                resultado["horarios_ignorados"] += 1
+                continue
+            db.add(
+                HorarioSalvo(
+                    nome=nome_destino,
+                    periodo_letivo=payload.destino,
+                    semestre=semestre_destino,
+                    grade=grade_destino,
+                    fixas=horario.fixas,
+                    status="rascunho",
+                    observacoes=horario.observacoes,
+                )
+            )
+            resultado["horarios_criados"] += 1
+
+    db.commit()
+    return AproveitarPeriodoRead(**resultado)
 
 
 @router.post("/professores", response_model=ProfessorRead, status_code=status.HTTP_201_CREATED)
@@ -265,7 +467,7 @@ def criar_atribuicao(payload: AtribuicaoCreate, db: Session = Depends(get_db)) -
         raise HTTPException(status_code=404, detail="Disciplina nao encontrada")
     if turma is None:
         raise HTTPException(status_code=404, detail="Turma nao encontrada")
-    _ensure_unique_atribuicao(payload.professor_id, payload.disciplina_id, payload.turma_id, payload.semestre, db)
+    _ensure_unique_atribuicao(payload.professor_id, payload.disciplina_id, payload.turma_id, payload.periodo_letivo, db)
 
     atribuicao = Atribuicao(**payload.model_dump())
     db.add(atribuicao)
@@ -304,7 +506,7 @@ def criar_atribuicoes_lote(payload: AtribuicaoLoteCreate, db: Session = Depends(
         turma_id = item.turma_id if hasattr(item, "turma_id") else item["turma_id"]
         aulas_semanais = item.aulas_semanais if hasattr(item, "aulas_semanais") else item["aulas_semanais"]
         turma = turmas_por_id[turma_id]
-        existente = _find_atribuicao(payload.professor_id, payload.disciplina_id, turma_id, payload.semestre, db)
+        existente = _find_atribuicao(payload.professor_id, payload.disciplina_id, turma_id, payload.periodo_letivo, db)
         if existente is not None:
             ignoradas.append(f"{turma.ano}{turma.curso.sigla} - {turma.nome}")
             continue
@@ -315,6 +517,7 @@ def criar_atribuicoes_lote(payload: AtribuicaoLoteCreate, db: Session = Depends(
             turma_id=turma_id,
             aulas_semanais=aulas_semanais,
             prefere_aula_dupla=payload.prefere_aula_dupla,
+            periodo_letivo=payload.periodo_letivo,
             semestre=payload.semestre,
             observacoes=payload.observacoes,
         )
@@ -350,7 +553,7 @@ def atualizar_atribuicao(atribuicao_id: int, payload: AtribuicaoCreate, db: Sess
         raise HTTPException(status_code=404, detail="Disciplina nao encontrada")
     if db.get(Turma, payload.turma_id) is None:
         raise HTTPException(status_code=404, detail="Turma nao encontrada")
-    _ensure_unique_atribuicao(payload.professor_id, payload.disciplina_id, payload.turma_id, payload.semestre, db, atribuicao_id)
+    _ensure_unique_atribuicao(payload.professor_id, payload.disciplina_id, payload.turma_id, payload.periodo_letivo, db, atribuicao_id)
     for key, value in payload.model_dump().items():
         setattr(atribuicao, key, value)
     db.commit()
@@ -423,7 +626,14 @@ def salvar_horario(payload: HorarioSalvoCreate, db: Session = Depends(get_db)) -
     Se o nome do horário já existe no sistema (case-insensitive), o horário existente 
     é atualizado com os novos dados em vez de criar um duplicado.
     """
-    existente = db.query(HorarioSalvo).filter(func.lower(HorarioSalvo.nome) == func.lower(payload.nome)).first()
+    existente = (
+        db.query(HorarioSalvo)
+        .filter(
+            func.lower(HorarioSalvo.nome) == func.lower(payload.nome),
+            HorarioSalvo.periodo_letivo == payload.periodo_letivo,
+        )
+        .first()
+    )
     
     if existente is not None:
         # Horário com este nome já existe, atualizar em vez de duplicar
@@ -486,17 +696,17 @@ def excluir_horario(horario_id: int, db: Session = Depends(get_db)) -> None:
 @router.post("/horarios-pdf")
 def exportar_horario_pdf(payload: HorarioPdfRequest, db: Session = Depends(get_db)) -> Response:
     turmas = db.query(Turma).join(Curso).order_by(Turma.ano, Curso.sigla, Turma.nome).all()
-    atribuicoes = db.query(Atribuicao).all()
+    atribuicoes = db.query(Atribuicao).filter(Atribuicao.periodo_letivo == payload.periodo_letivo).all()
     atribuicoes_por_id = {atribuicao.id: atribuicao for atribuicao in atribuicoes}
     pdf = gerar_pdf_horario_geral(
-        nome=payload.nome or f"HORARIO ESCOLAR 2026.{payload.semestre}",
+        nome=payload.nome or f"HORARIO ESCOLAR {payload.periodo_letivo}",
         semestre=payload.semestre,
         grade=payload.grade,
         fixas=payload.fixas,
         turmas=turmas,
         atribuicoes_por_id=atribuicoes_por_id,
     )
-    filename = f"horario-geral-2026-{payload.semestre}.pdf"
+    filename = f"horario-geral-{payload.periodo_letivo}.pdf"
     return Response(
         content=pdf,
         media_type="application/pdf",
@@ -511,15 +721,16 @@ def exportar_horario_turma_pdf(payload: HorarioPdfRequest, db: Session = Depends
     turma = db.get(Turma, payload.turma_id)
     if turma is None:
         raise HTTPException(status_code=404, detail="Turma nao encontrada")
-    atribuicoes = db.query(Atribuicao).all()
+    atribuicoes = db.query(Atribuicao).filter(Atribuicao.periodo_letivo == payload.periodo_letivo).all()
     pdf = gerar_pdf_horario_turma(
+        periodo_letivo=payload.periodo_letivo,
         semestre=payload.semestre,
         grade=payload.grade,
         fixas=payload.fixas,
         turma=turma,
         atribuicoes_por_id={atribuicao.id: atribuicao for atribuicao in atribuicoes},
     )
-    filename = f"horario-turma-{turma.ano}{turma.curso.sigla}-2026-{payload.semestre}.pdf"
+    filename = f"horario-turma-{turma.ano}{turma.curso.sigla}-{payload.periodo_letivo}.pdf"
     return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
@@ -530,14 +741,15 @@ def exportar_horario_professor_pdf(payload: HorarioPdfRequest, db: Session = Dep
     professor = db.get(Professor, payload.professor_id)
     if professor is None:
         raise HTTPException(status_code=404, detail="Professor nao encontrado")
-    atribuicoes = db.query(Atribuicao).all()
+    atribuicoes = db.query(Atribuicao).filter(Atribuicao.periodo_letivo == payload.periodo_letivo).all()
     pdf = gerar_pdf_horario_professor(
+        periodo_letivo=payload.periodo_letivo,
         semestre=payload.semestre,
         grade=payload.grade,
         professor=professor,
         atribuicoes_por_id={atribuicao.id: atribuicao for atribuicao in atribuicoes},
     )
-    filename = f"horario-professor-{professor.id}-2026-{payload.semestre}.pdf"
+    filename = f"horario-professor-{professor.id}-{payload.periodo_letivo}.pdf"
     return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
@@ -565,6 +777,7 @@ def _atribuicao_read(atribuicao: Atribuicao) -> AtribuicaoRead:
         turma_nome=f"{atribuicao.turma.ano}{atribuicao.turma.curso.sigla} - {atribuicao.turma.nome}",
         aulas_semanais=atribuicao.aulas_semanais,
         prefere_aula_dupla=atribuicao.prefere_aula_dupla,
+        periodo_letivo=atribuicao.periodo_letivo,
         semestre=atribuicao.semestre,
         observacoes=atribuicao.observacoes,
     )
@@ -577,6 +790,7 @@ def _atividade_read(atividade: AtividadeForaSala) -> AtividadeForaSalaRead:
         professor_nome=atividade.professor.nome,
         tipo=atividade.tipo,
         aulas_semanais=atividade.aulas_semanais,
+        periodo_letivo=atividade.periodo_letivo,
         semestre=atividade.semestre,
         observacoes=atividade.observacoes,
     )
@@ -586,6 +800,7 @@ def _horario_read(horario: HorarioSalvo) -> HorarioSalvoRead:
     return HorarioSalvoRead(
         id=horario.id,
         nome=horario.nome,
+        periodo_letivo=horario.periodo_letivo,
         semestre=horario.semestre,
         grade=horario.grade,
         fixas=horario.fixas,
@@ -663,19 +878,19 @@ def _ensure_unique_atribuicao(
     professor_id: int,
     disciplina_id: int,
     turma_id: int,
-    semestre: int,
+    periodo_letivo: str,
     db: Session,
     ignore_id: int | None = None,
 ) -> None:
-    if _find_atribuicao(professor_id, disciplina_id, turma_id, semestre, db, ignore_id):
-        raise HTTPException(status_code=400, detail="Carga horaria ja cadastrada para esse professor, disciplina, turma e semestre")
+    if _find_atribuicao(professor_id, disciplina_id, turma_id, periodo_letivo, db, ignore_id):
+        raise HTTPException(status_code=400, detail="Carga horaria ja cadastrada para esse professor, disciplina, turma e periodo letivo")
 
 
 def _find_atribuicao(
     professor_id: int,
     disciplina_id: int,
     turma_id: int,
-    semestre: int,
+    periodo_letivo: str,
     db: Session,
     ignore_id: int | None = None,
 ) -> Atribuicao | None:
@@ -683,8 +898,33 @@ def _find_atribuicao(
         Atribuicao.professor_id == professor_id,
         Atribuicao.disciplina_id == disciplina_id,
         Atribuicao.turma_id == turma_id,
-        Atribuicao.semestre == semestre,
+        Atribuicao.periodo_letivo == periodo_letivo,
     )
     if ignore_id is not None:
         query = query.filter(Atribuicao.id != ignore_id)
     return query.first()
+
+
+def _validar_codigo_periodo(codigo: str) -> None:
+    partes = codigo.split(".")
+    if len(partes) != 2 or not partes[0].isdigit() or partes[1] not in {"1", "2"}:
+        raise HTTPException(status_code=400, detail="Use o formato AAAA.1 ou AAAA.2")
+
+
+def _semestre_do_periodo(codigo: str) -> int:
+    _validar_codigo_periodo(codigo)
+    return int(codigo.split(".")[1])
+
+
+def _desativar_periodos(db: Session) -> None:
+    db.query(PeriodoLetivo).update({PeriodoLetivo.ativo: False})
+
+
+def _periodo_em_uso(codigo: str, db: Session) -> bool:
+    return any(
+        [
+            db.query(Atribuicao).filter(Atribuicao.periodo_letivo == codigo).first(),
+            db.query(AtividadeForaSala).filter(AtividadeForaSala.periodo_letivo == codigo).first(),
+            db.query(HorarioSalvo).filter(HorarioSalvo.periodo_letivo == codigo).first(),
+        ]
+    )

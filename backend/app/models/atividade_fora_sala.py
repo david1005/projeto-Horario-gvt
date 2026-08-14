@@ -12,8 +12,8 @@ class AtividadeForaSala(Base):
     professor_id: Mapped[int] = mapped_column(ForeignKey("professores.id"), nullable=False)
     tipo: Mapped[TipoAtividadeForaSala] = mapped_column(String(40), nullable=False)
     aulas_semanais: Mapped[int] = mapped_column(Integer, nullable=False)
+    periodo_letivo: Mapped[str] = mapped_column(String(10), default="2026.1", nullable=False)
     semestre: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     observacoes: Mapped[str | None] = mapped_column(String(500))
 
     professor = relationship("Professor", back_populates="atividades_fora_sala")
-
