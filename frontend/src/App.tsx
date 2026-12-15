@@ -1,16 +1,22 @@
-import { ReactNode, useEffect, useMemo, useState } from "react";
+import { ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   BookOpen,
   CalendarDays,
   DatabaseBackup,
   Download,
+  FileSpreadsheet,
   GraduationCap,
   Plus,
   RefreshCw,
+  RotateCcw,
+  School,
   Search,
   Trash2,
+  Upload,
   UserRound,
   UserCog,
   UsersRound,
@@ -35,7 +41,7 @@ const PERIODOS_POR_TURNO: Record<string, number[]> = {
   tarde: [6, 7, 8, 9],
   noite: [],
 };
-const tiposAtividade = [
+const tiposAtividadeLegado = [
   { value: "planejamento_individual", label: "Planejamento individual" },
   { value: "planejamento_coletivo", label: "Planejamento coletivo" },
   { value: "pca_elaboracao_correcao", label: "PCA - elaboracao/correcao" },
@@ -50,12 +56,15 @@ const tiposAtividade = [
   { value: "outra", label: "Outra" },
 ];
 
-type View = "cadastros" | "matriz" | "periodos" | "professores" | "disciplinas" | "turmas" | "atividades" | "grade" | "por_turma" | "backups" | "usuarios";
+type View = "cadastros" | "cursos" | "matriz" | "cargas" | "periodos" | "professores" | "disciplinas" | "turmas" | "atividades" | "grade" | "por_turma" | "backups" | "usuarios";
+type SidebarMenu = "cadastros" | "planejamento" | "professores" | "horarios" | "administracao";
 
 type Curso = {
   id: number;
   nome: string;
   sigla: string;
+  ativo: boolean;
+  observacoes?: string | null;
 };
 
 type PeriodoLetivo = {
@@ -80,7 +89,7 @@ type Disciplina = {
 
 type MatrizCurricularItem = {
   id: number;
-  curso_id: number;
+  curso_id: number | null;
   curso_nome: string;
   curso_sigla: string;
   ano: number;
@@ -89,8 +98,23 @@ type MatrizCurricularItem = {
   disciplina_nome: string;
   base_curricular: string;
   aulas_semanais: number;
+  periodo_letivo: string;
   versao: string;
   observacoes?: string | null;
+};
+
+type VersaoMatriz = {
+  id: number;
+  curso_id: number;
+  curso_nome: string;
+  curso_sigla: string;
+  nome: string;
+  ano_referencia?: number | null;
+  status: "rascunho" | "ativa" | "arquivada";
+  observacoes?: string | null;
+  total_componentes: number;
+  semestres_preenchidos: number;
+  criado_em: string;
 };
 
 type Turma = {
@@ -130,6 +154,44 @@ type AtividadeForaSala = {
   observacoes?: string | null;
 };
 
+type TipoAtividade = {
+  id: number;
+  codigo: string;
+  nome: string;
+  ativo: boolean;
+};
+
+type AulaGradeIndividual = {
+  atribuicao_id: number;
+  disciplina_nome: string;
+  turma_nome: string;
+  dia_semana: string;
+  periodo: number;
+};
+
+type AlocacaoAtividade = {
+  id: number;
+  atividade_id: number;
+  professor_id: number;
+  professor_nome: string;
+  tipo: string;
+  tipo_nome: string;
+  aulas_semanais: number;
+  dia_semana: string;
+  periodo: number;
+};
+
+type GradeIndividualProfessor = {
+  professor_id: number;
+  professor_nome: string;
+  periodo_letivo: string;
+  horario_id?: number | null;
+  horario_nome?: string | null;
+  aulas: AulaGradeIndividual[];
+  atividades: AlocacaoAtividade[];
+  conflitos: string[];
+};
+
 type HorarioSalvo = {
   id: number;
   nome: string;
@@ -146,6 +208,29 @@ type BackupArquivo = {
   nome: string;
   tamanho_bytes: number;
   criado_em: string;
+};
+
+type ImportacaoLoteResultado = {
+  total_linhas: number;
+  validos: Array<{ linha: number; nome: string }>;
+  ignorados: Array<{ linha: number; nome: string; motivo: string }>;
+  erros: Array<{ linha: number; nome: string; mensagem: string }>;
+};
+
+type ImportacaoMatrizResultado = {
+  total_linhas: number;
+  validos: Array<{
+    linha: number;
+    disciplina: string;
+    base_curricular: string;
+    ano: number;
+    semestre: number;
+    aulas_semanais: number;
+    carga_horaria_total?: number | null;
+    disciplina_nova: boolean;
+  }>;
+  ignorados: Array<{ linha: number; nome: string; motivo: string }>;
+  erros: Array<{ linha: number; nome: string; mensagem: string }>;
 };
 
 type UsuarioSistema = {
@@ -165,7 +250,15 @@ type EditingState =
   | { type: "atividade"; item: AtividadeForaSala }
   | null;
 
-function fetchComTokenLocal(url: string, options?: RequestInit) {
+const SESSAO_EXPIRADA_EVENT = "horario-gvt:sessao-expirada";
+
+function limparSessaoLocal() {
+  localStorage.removeItem("token");
+  localStorage.removeItem("usuario_nome");
+  localStorage.removeItem("usuario_perfil");
+}
+
+async function fetchComTokenLocal(url: string, options?: RequestInit) {
   const token = localStorage.getItem("token");
   const headers: Record<string, string> = {
     ...(options?.headers as Record<string, string> | undefined),
@@ -173,7 +266,12 @@ function fetchComTokenLocal(url: string, options?: RequestInit) {
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  return fetch(url, { ...options, headers });
+  const response = await fetch(url, { ...options, headers });
+  if (token && response.status === 401 && token === localStorage.getItem("token")) {
+    limparSessaoLocal();
+    window.dispatchEvent(new Event(SESSAO_EXPIRADA_EVENT));
+  }
+  return response;
 }
 
 function App() {
@@ -181,14 +279,18 @@ function App() {
   const [usuarioAtual, setUsuarioAtual] = useState<{ nome: string; perfil: string } | null>(null);
   const [view, setView] = useState<View>("cadastros");
   const [sidebarRecolhida, setSidebarRecolhida] = useState(localStorage.getItem("sidebar_recolhida") === "true");
+  const [menuAberto, setMenuAberto] = useState<SidebarMenu | null>(null);
   const [cursos, setCursos] = useState<Curso[]>([]);
+  const [todosCursos, setTodosCursos] = useState<Curso[]>([]);
   const [periodosLetivos, setPeriodosLetivos] = useState<PeriodoLetivo[]>([]);
   const [professores, setProfessores] = useState<Professor[]>([]);
   const [disciplinas, setDisciplinas] = useState<Disciplina[]>([]);
   const [matrizCurricular, setMatrizCurricular] = useState<MatrizCurricularItem[]>([]);
+  const [versoesMatriz, setVersoesMatriz] = useState<VersaoMatriz[]>([]);
   const [turmas, setTurmas] = useState<Turma[]>([]);
   const [atribuicoes, setAtribuicoes] = useState<Atribuicao[]>([]);
   const [atividades, setAtividades] = useState<AtividadeForaSala[]>([]);
+  const [tiposAtividade, setTiposAtividade] = useState<TipoAtividade[]>([]);
   const [horarios, setHorarios] = useState<HorarioSalvo[]>([]);
   const [status, setStatus] = useState("Carregando dados...");
   const [loading, setLoading] = useState(false);
@@ -204,10 +306,26 @@ function App() {
     }
   }, []);
 
+  useEffect(() => {
+    function encerrarSessaoExpirada() {
+      setAutenticado(false);
+      setUsuarioAtual(null);
+      setView("cadastros");
+      setStatus("Sessao expirada. Entre novamente.");
+    }
+
+    window.addEventListener(SESSAO_EXPIRADA_EVENT, encerrarSessaoExpirada);
+    return () => window.removeEventListener(SESSAO_EXPIRADA_EVENT, encerrarSessaoExpirada);
+  }, []);
+
+  useEffect(() => {
+    if (localStorage.getItem("token")) {
+      fetchComTokenLocal(`${AUTH_API_URL}/me`).catch(() => undefined);
+    }
+  }, []);
+
   function fazerLogout() {
-    localStorage.removeItem("token");
-    localStorage.removeItem("usuario_nome");
-    localStorage.removeItem("usuario_perfil");
+    limparSessaoLocal();
     setAutenticado(false);
     setUsuarioAtual(null);
   }
@@ -217,6 +335,16 @@ function App() {
       localStorage.setItem("sidebar_recolhida", String(!atual));
       return !atual;
     });
+  }
+
+  function alternarMenu(menu: SidebarMenu) {
+    if (sidebarRecolhida) {
+      setSidebarRecolhida(false);
+      localStorage.setItem("sidebar_recolhida", "false");
+      setMenuAberto(menu);
+      return;
+    }
+    setMenuAberto((aberto) => aberto === menu ? null : menu);
   }
 
   const cargaPorProfessor = useMemo(() => {
@@ -234,46 +362,39 @@ function App() {
     return atividades.reduce((total, item) => total + item.aulas_semanais, 0);
   }, [atividades]);
 
-  function fetchComToken(url: string, options?: RequestInit) {
-    const token = localStorage.getItem("token");
-    const headers: Record<string, string> = {
-      ...(options?.headers as Record<string, string> | undefined),
-    };
-    
-    if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
-    }
-    
-    return fetch(url, { ...options, headers });
-  }
-
   async function loadData() {
     setLoading(true);
     try {
-      const [cursosRes, periodosRes, professoresRes, disciplinasRes, matrizRes, turmasRes, atribuicoesRes, atividadesRes, horariosRes] = await Promise.all([
-        fetch(`${API_URL}/cursos`),
-        fetch(`${API_URL}/periodos-letivos`),
-        fetch(`${API_URL}/professores`),
-        fetch(`${API_URL}/disciplinas`),
-        fetch(`${API_URL}/matriz-curricular`),
-        fetch(`${API_URL}/turmas`),
-        fetch(`${API_URL}/atribuicoes`),
-        fetch(`${API_URL}/atividades`),
-        fetch(`${API_URL}/horarios`),
+      const [cursosRes, todosCursosRes, periodosRes, professoresRes, disciplinasRes, matrizRes, versoesMatrizRes, turmasRes, atribuicoesRes, atividadesRes, tiposAtividadeRes, horariosRes] = await Promise.all([
+        fetchComTokenLocal(`${API_URL}/cursos`),
+        fetchComTokenLocal(`${API_URL}/cursos?incluir_inativos=true`),
+        fetchComTokenLocal(`${API_URL}/periodos-letivos`),
+        fetchComTokenLocal(`${API_URL}/professores`),
+        fetchComTokenLocal(`${API_URL}/disciplinas`),
+        fetchComTokenLocal(`${API_URL}/matriz-curricular`),
+        fetchComTokenLocal(`${API_URL}/matrizes-versoes`),
+        fetchComTokenLocal(`${API_URL}/turmas`),
+        fetchComTokenLocal(`${API_URL}/atribuicoes`),
+        fetchComTokenLocal(`${API_URL}/atividades`),
+        fetchComTokenLocal(`${API_URL}/tipos-atividade?incluir_inativos=true`),
+        fetchComTokenLocal(`${API_URL}/horarios`),
       ]);
 
-      if (![cursosRes, periodosRes, professoresRes, disciplinasRes, matrizRes, turmasRes, atribuicoesRes, atividadesRes, horariosRes].every((res) => res.ok)) {
+      if (![cursosRes, todosCursosRes, periodosRes, professoresRes, disciplinasRes, matrizRes, versoesMatrizRes, turmasRes, atribuicoesRes, atividadesRes, tiposAtividadeRes, horariosRes].every((res) => res.ok)) {
         throw new Error("Nao foi possivel carregar todos os cadastros.");
       }
 
       setCursos(await cursosRes.json());
+      setTodosCursos(await todosCursosRes.json());
       setPeriodosLetivos(await periodosRes.json());
       setProfessores(await professoresRes.json());
       setDisciplinas(await disciplinasRes.json());
       setMatrizCurricular(await matrizRes.json());
+      setVersoesMatriz(await versoesMatrizRes.json());
       setTurmas(await turmasRes.json());
       setAtribuicoes(await atribuicoesRes.json());
       setAtividades(await atividadesRes.json());
+      setTiposAtividade(await tiposAtividadeRes.json());
       setHorarios(await horariosRes.json());
       setStatus("Dados atualizados.");
     } catch (error) {
@@ -292,7 +413,7 @@ function App() {
   async function submitJson(path: string, form: HTMLFormElement, payload: Record<string, unknown>) {
     setLoading(true);
     try {
-      const response = await fetch(`${API_URL}/${path}`, {
+      const response = await fetchComTokenLocal(`${API_URL}/${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -323,7 +444,7 @@ function App() {
   async function updateJson(path: string, payload: Record<string, unknown>) {
     setLoading(true);
     try {
-      const response = await fetch(`${API_URL}/${path}`, {
+      const response = await fetchComTokenLocal(`${API_URL}/${path}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -345,7 +466,7 @@ function App() {
     if (!window.confirm("Confirma excluir este registro?")) return;
     setLoading(true);
     try {
-      const response = await fetch(`${API_URL}/${path}`, { method: "DELETE" });
+      const response = await fetchComTokenLocal(`${API_URL}/${path}`, { method: "DELETE" });
       if (!response.ok) {
         const data = await response.json().catch(() => null);
         throw new Error(data?.detail ?? "Nao foi possivel excluir.");
@@ -385,17 +506,64 @@ function App() {
           </button>
         </div>
         <nav>
-          <NavButton active={view === "cadastros"} icon={<CalendarDays size={18} />} label="Cadastros" onClick={() => setView("cadastros")} />
-          <NavButton active={view === "periodos"} icon={<CalendarDays size={18} />} label="Periodos" onClick={() => setView("periodos")} />
-          <NavButton active={view === "grade"} icon={<WandSparkles size={18} />} label="Grade" onClick={() => setView("grade")} />
-          <NavButton active={view === "professores"} icon={<UserRound size={18} />} label="Professores" onClick={() => setView("professores")} />
-          <NavButton active={view === "disciplinas"} icon={<GraduationCap size={18} />} label="Disciplinas" onClick={() => setView("disciplinas")} />
-          <NavButton active={view === "turmas"} icon={<UsersRound size={18} />} label="Turmas" onClick={() => setView("turmas")} />
-          <NavButton active={view === "atividades"} icon={<ClipboardList size={18} />} label="Atividades" onClick={() => setView("atividades")} />
-          <NavButton active={view === "por_turma"} icon={<CalendarDays size={18} />} label="Por turma" onClick={() => setView("por_turma")} />
-          <NavButton active={view === "backups"} icon={<DatabaseBackup size={18} />} label="Backups" onClick={() => setView("backups")} />
+          <SidebarMenuGroup
+            active={["cadastros", "cursos", "disciplinas", "turmas"].includes(view)}
+            icon={<CalendarDays size={18} />}
+            label="Cadastros"
+            onToggle={() => alternarMenu("cadastros")}
+            open={menuAberto === "cadastros"}
+          >
+            <NavButton active={view === "cadastros"} icon={<ClipboardList size={16} />} label="Cadastro geral" onClick={() => setView("cadastros")} />
+            <NavButton active={view === "cursos"} icon={<School size={16} />} label="Cursos" onClick={() => setView("cursos")} />
+            <NavButton active={view === "disciplinas"} icon={<GraduationCap size={16} />} label="Disciplinas" onClick={() => setView("disciplinas")} />
+            <NavButton active={view === "turmas"} icon={<UsersRound size={16} />} label="Turmas" onClick={() => setView("turmas")} />
+          </SidebarMenuGroup>
+
+          <SidebarMenuGroup
+            active={["periodos", "matriz", "cargas"].includes(view)}
+            icon={<BookOpen size={18} />}
+            label="Planejamento"
+            onToggle={() => alternarMenu("planejamento")}
+            open={menuAberto === "planejamento"}
+          >
+            <NavButton active={view === "periodos"} icon={<CalendarDays size={16} />} label="Periodos letivos" onClick={() => setView("periodos")} />
+            <NavButton active={view === "matriz"} icon={<BookOpen size={16} />} label="Matrizes curriculares" onClick={() => setView("matriz")} />
+            <NavButton active={view === "cargas"} icon={<ClipboardList size={16} />} label="Cargas horarias" onClick={() => setView("cargas")} />
+          </SidebarMenuGroup>
+
+          <SidebarMenuGroup
+            active={["professores", "atividades"].includes(view)}
+            icon={<UserRound size={18} />}
+            label="Professores"
+            onToggle={() => alternarMenu("professores")}
+            open={menuAberto === "professores"}
+          >
+            <NavButton active={view === "professores"} icon={<UserRound size={16} />} label="Visao por professor" onClick={() => setView("professores")} />
+            <NavButton active={view === "atividades"} icon={<ClipboardList size={16} />} label="Atividades" onClick={() => setView("atividades")} />
+          </SidebarMenuGroup>
+
+          <SidebarMenuGroup
+            active={["grade", "por_turma"].includes(view)}
+            icon={<WandSparkles size={18} />}
+            label="Horarios"
+            onToggle={() => alternarMenu("horarios")}
+            open={menuAberto === "horarios"}
+          >
+            <NavButton active={view === "grade"} icon={<WandSparkles size={16} />} label="Grade geral" onClick={() => setView("grade")} />
+            <NavButton active={view === "por_turma"} icon={<CalendarDays size={16} />} label="Por turma" onClick={() => setView("por_turma")} />
+          </SidebarMenuGroup>
+
           {usuarioAtual?.perfil === "admin" && (
-            <NavButton active={view === "usuarios"} icon={<UserCog size={18} />} label="Usuarios" onClick={() => setView("usuarios")} />
+            <SidebarMenuGroup
+              active={["backups", "usuarios"].includes(view)}
+              icon={<UserCog size={18} />}
+              label="Administracao"
+              onToggle={() => alternarMenu("administracao")}
+              open={menuAberto === "administracao"}
+            >
+              <NavButton active={view === "usuarios"} icon={<UserCog size={16} />} label="Usuarios" onClick={() => setView("usuarios")} />
+              <NavButton active={view === "backups"} icon={<DatabaseBackup size={16} />} label="Backups" onClick={() => setView("backups")} />
+            </SidebarMenuGroup>
           )}
         </nav>
         <button 
@@ -426,10 +594,7 @@ function App() {
             cursos={cursos}
             professores={professores}
             disciplinas={disciplinas}
-            matrizCurricular={matrizCurricular}
-            periodosLetivos={periodosDisponiveis}
             turmas={turmas}
-            atribuicoes={atribuicoes}
             cargaPorProfessor={cargaPorProfessor}
             onDelete={deleteJson}
             onEdit={setEditing}
@@ -439,7 +604,23 @@ function App() {
         )}
 
         {view === "professores" && (
-          <ProfessoresView professores={professores} atribuicoes={atribuicoes} cargaPorProfessor={cargaPorProfessor} />
+          <ProfessoresView
+            professores={professores}
+            atribuicoes={atribuicoes}
+            cargaPorProfessor={cargaPorProfessor}
+            onReload={loadData}
+            onStatus={setStatus}
+            podeImportar={usuarioAtual?.perfil === "admin"}
+          />
+        )}
+
+        {view === "cursos" && (
+          <CursosView
+            cursos={todosCursos}
+            onDelete={deleteJson}
+            onSubmit={submitJson}
+            onUpdate={updateJson}
+          />
         )}
 
         {view === "periodos" && (
@@ -453,7 +634,41 @@ function App() {
         )}
 
         {view === "disciplinas" && (
-          <DisciplinasView disciplinas={disciplinas} atribuicoes={atribuicoes} />
+          <DisciplinasView
+            disciplinas={disciplinas}
+            atribuicoes={atribuicoes}
+            onReload={loadData}
+            onStatus={setStatus}
+            podeImportar={usuarioAtual?.perfil === "admin"}
+          />
+        )}
+
+        {view === "matriz" && (
+          <ModelosMatrizView
+            cursos={cursos}
+            onDelete={deleteJson}
+            onReload={loadData}
+            onStatus={setStatus}
+            onSubmit={submitJson}
+            onUpdate={updateJson}
+            periodosLetivos={periodosDisponiveis}
+            podeImportar={usuarioAtual?.perfil === "admin"}
+            versoes={versoesMatriz}
+          />
+        )}
+
+        {view === "cargas" && (
+          <CargasHorariasView
+            atribuicoes={atribuicoes}
+            disciplinas={disciplinas}
+            matrizCurricular={matrizCurricular}
+            onDelete={deleteJson}
+            onEdit={setEditing}
+            onSubmit={submitJson}
+            periodosLetivos={periodosDisponiveis}
+            professores={professores}
+            turmas={turmas}
+          />
         )}
 
         {view === "turmas" && (
@@ -468,6 +683,8 @@ function App() {
             onDelete={deleteJson}
             onEdit={setEditing}
             onSubmit={submitJson}
+            onUpdate={updateJson}
+            tiposAtividade={tiposAtividade}
           />
         )}
 
@@ -499,6 +716,7 @@ function App() {
             }}
             professores={professores}
             periodosLetivos={periodosDisponiveis}
+            tiposAtividade={tiposAtividade}
             turmas={turmas}
           />
         )}
@@ -582,12 +800,9 @@ function LoginScreen({ onLogin }: { onLogin: (nome: string, perfil: string) => v
 
 function CadastrosView({
   cursos,
-  periodosLetivos,
   professores,
   disciplinas,
-  matrizCurricular,
   turmas,
-  atribuicoes,
   cargaPorProfessor,
   onDelete,
   onEdit,
@@ -595,12 +810,9 @@ function CadastrosView({
   onUpdate,
 }: {
   cursos: Curso[];
-  periodosLetivos: string[];
   professores: Professor[];
   disciplinas: Disciplina[];
-  matrizCurricular: MatrizCurricularItem[];
   turmas: Turma[];
-  atribuicoes: Atribuicao[];
   cargaPorProfessor: Record<number, number>;
   onDelete: DeleteHandler;
   onEdit: (editing: EditingState) => void;
@@ -645,14 +857,6 @@ function CadastrosView({
         <ProfessorForm onSubmit={onSubmit} />
         <DisciplinaForm onSubmit={onSubmit} />
         <TurmaForm cursos={cursos} onSubmit={onSubmit} />
-        <AtribuicaoForm
-          professores={professores}
-          disciplinas={disciplinas}
-          matrizCurricular={matrizCurricular}
-          periodosLetivos={periodosLetivos}
-          turmas={turmas}
-          onSubmit={onSubmit}
-        />
       </section>
 
       <section className="cadastro-filter-panel">
@@ -755,8 +959,48 @@ function CadastrosView({
         </ListPanel>}
       </section>
 
-      <AtribuicoesTable atribuicoes={atribuicoes} onDelete={onDelete} onEdit={onEdit} periodosLetivos={periodosLetivos} />
     </>
+  );
+}
+
+function CargasHorariasView({
+  atribuicoes,
+  disciplinas,
+  matrizCurricular,
+  onDelete,
+  onEdit,
+  onSubmit,
+  periodosLetivos,
+  professores,
+  turmas,
+}: {
+  atribuicoes: Atribuicao[];
+  disciplinas: Disciplina[];
+  matrizCurricular: MatrizCurricularItem[];
+  onDelete: DeleteHandler;
+  onEdit: (editing: EditingState) => void;
+  onSubmit: SubmitHandler;
+  periodosLetivos: string[];
+  professores: Professor[];
+  turmas: Turma[];
+}) {
+  return (
+    <div className="cargas-page">
+      <AtribuicaoForm
+        professores={professores}
+        disciplinas={disciplinas}
+        matrizCurricular={matrizCurricular}
+        periodosLetivos={periodosLetivos}
+        turmas={turmas}
+        onSubmit={onSubmit}
+      />
+      <AtribuicoesTable
+        atribuicoes={atribuicoes}
+        onDelete={onDelete}
+        onEdit={onEdit}
+        periodosLetivos={periodosLetivos}
+      />
+    </div>
   );
 }
 
@@ -764,18 +1008,20 @@ function ProfessoresView({
   professores,
   atribuicoes,
   cargaPorProfessor,
+  onReload,
+  onStatus,
+  podeImportar,
 }: {
   professores: Professor[];
   atribuicoes: Atribuicao[];
   cargaPorProfessor: Record<number, number>;
+  onReload: () => Promise<void>;
+  onStatus: (status: string) => void;
+  podeImportar: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [tipo, setTipo] = useState("todos");
   const [carga, setCarga] = useState("todos");
-
-  if (professores.length === 0) {
-    return <EmptyState title="Nenhum professor cadastrado" text="Cadastre professores primeiro para analisar cargas e turmas vinculadas." />;
-  }
 
   const professoresFiltrados = professores.filter((professor) => {
     const itens = atribuicoes.filter((item) => item.professor_id === professor.id);
@@ -797,7 +1043,21 @@ function ProfessoresView({
 
   return (
     <>
-      <section className="filter-panel">
+      {podeImportar && (
+        <ImportacaoLotePanel
+          endpoint="professores"
+          modeloNome="modelo-professores.xlsx"
+          onReload={onReload}
+          onStatus={onStatus}
+          rotuloPlural="professores"
+          titulo="Importar professores"
+        />
+      )}
+
+      {professores.length === 0 ? (
+        <EmptyState title="Nenhum professor cadastrado" text="Use o cadastro individual ou importe a planilha de professores." />
+      ) : <>
+      <section className="filter-panel professor-filter-panel">
         <div className="search-field">
           <Search size={18} />
           <input
@@ -846,17 +1106,192 @@ function ProfessoresView({
           })}
         </section>
       )}
+      </>}
     </>
   );
 }
 
-function DisciplinasView({ disciplinas, atribuicoes }: { disciplinas: Disciplina[]; atribuicoes: Atribuicao[] }) {
-  if (disciplinas.length === 0) {
-    return <EmptyState title="Nenhuma disciplina cadastrada" text="Cadastre disciplinas para enxergar onde cada componente aparece." />;
+function ImportacaoLotePanel({
+  endpoint,
+  modeloNome,
+  onReload,
+  onStatus,
+  rotuloPlural,
+  titulo,
+}: {
+  endpoint: "professores" | "disciplinas";
+  modeloNome: string;
+  onReload: () => Promise<void>;
+  onStatus: (status: string) => void;
+  rotuloPlural: string;
+  titulo: string;
+}) {
+  const [arquivo, setArquivo] = useState<File | null>(null);
+  const [resultado, setResultado] = useState<ImportacaoLoteResultado | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  async function baixarModelo() {
+    setLoading(true);
+    try {
+      const response = await fetchComTokenLocal(`${API_URL}/${endpoint}/importacao/modelo`);
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? "Nao foi possivel baixar o modelo.");
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = modeloNome;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : "Erro ao baixar modelo.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function enviarPlanilha(path: string) {
+    if (!arquivo) {
+      throw new Error("Selecione uma planilha .xlsx ou .csv.");
+    }
+    return fetchComTokenLocal(`${API_URL}/${endpoint}/importacao${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Import-Filename": encodeURIComponent(arquivo.name),
+      },
+      body: arquivo,
+    });
+  }
+
+  async function validarPlanilha() {
+    setLoading(true);
+    try {
+      const response = await enviarPlanilha("/validar");
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? "Nao foi possivel validar a planilha.");
+      }
+      const data: ImportacaoLoteResultado = await response.json();
+      setResultado(data);
+      onStatus(data.erros.length ? "A planilha possui linhas que precisam ser corrigidas." : "Planilha validada.");
+    } catch (error) {
+      setResultado(null);
+      onStatus(error instanceof Error ? error.message : "Erro ao validar planilha.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function importarPlanilha() {
+    if (!resultado || resultado.erros.length || resultado.validos.length === 0) {
+      return;
+    }
+    if (!window.confirm(`Cadastrar ${resultado.validos.length} ${rotuloPlural} da planilha?`)) {
+      return;
+    }
+    setLoading(true);
+    try {
+      const response = await enviarPlanilha("");
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? `Nao foi possivel importar ${rotuloPlural}.`);
+      }
+      const data: { criados: number; ignorados: unknown[] } = await response.json();
+      await onReload();
+      setArquivo(null);
+      setResultado(null);
+      onStatus(`${data.criados} ${rotuloPlural} cadastrados. ${data.ignorados.length} linhas ignoradas.`);
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : `Erro ao importar ${rotuloPlural}.`);
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
-    <section className="insight-grid">
+    <section className="panel batch-import-panel">
+      <div className="panel-title">
+        <FileSpreadsheet size={18} />
+        <h2>{titulo}</h2>
+      </div>
+      <div className="batch-import-controls">
+        <button className="secondary" disabled={loading} onClick={baixarModelo} type="button">
+          <Download size={16} /> Baixar modelo
+        </button>
+        <input
+          accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
+          disabled={loading}
+          onChange={(event) => {
+            setArquivo(event.target.files?.[0] ?? null);
+            setResultado(null);
+          }}
+          type="file"
+        />
+        <button className="secondary" disabled={loading || !arquivo} onClick={validarPlanilha} type="button">
+          <FileSpreadsheet size={16} /> Validar
+        </button>
+        <button
+          className="primary"
+          disabled={loading || !resultado || resultado.erros.length > 0 || resultado.validos.length === 0}
+          onClick={importarPlanilha}
+          type="button"
+        >
+          <Upload size={16} /> Importar {resultado?.validos.length ?? 0}
+        </button>
+      </div>
+
+      {resultado && (
+        <div className="batch-import-result">
+          <span>{resultado.total_linhas} linhas</span>
+          <strong>{resultado.validos.length} prontas</strong>
+          <span>{resultado.ignorados.length} ignoradas</span>
+          <span className={resultado.erros.length ? "import-error-count" : ""}>{resultado.erros.length} erros</span>
+        </div>
+      )}
+      {resultado && resultado.erros.length > 0 && (
+        <div className="import-errors">
+          {resultado.erros.slice(0, 8).map((erro) => (
+            <span key={`${erro.linha}-${erro.nome}`}>Linha {erro.linha}: {erro.mensagem}</span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function DisciplinasView({
+  disciplinas,
+  atribuicoes,
+  onReload,
+  onStatus,
+  podeImportar,
+}: {
+  disciplinas: Disciplina[];
+  atribuicoes: Atribuicao[];
+  onReload: () => Promise<void>;
+  onStatus: (status: string) => void;
+  podeImportar: boolean;
+}) {
+  return (
+    <>
+      {podeImportar && (
+        <ImportacaoLotePanel
+          endpoint="disciplinas"
+          modeloNome="modelo-disciplinas.xlsx"
+          onReload={onReload}
+          onStatus={onStatus}
+          rotuloPlural="disciplinas"
+          titulo="Importar disciplinas"
+        />
+      )}
+      {disciplinas.length === 0 ? (
+        <EmptyState title="Nenhuma disciplina cadastrada" text="Use o cadastro individual ou importe a planilha de disciplinas." />
+      ) : (
+      <section className="insight-grid">
       {disciplinas.map((disciplina) => {
         const itens = atribuicoes.filter((item) => item.disciplina_id === disciplina.id);
         const total = itens.reduce((sum, item) => sum + item.aulas_semanais, 0);
@@ -873,7 +1308,9 @@ function DisciplinasView({ disciplinas, atribuicoes }: { disciplinas: Disciplina
           </article>
         );
       })}
-    </section>
+      </section>
+      )}
+    </>
   );
 }
 
@@ -910,12 +1347,13 @@ function TurmasView({ turmas, atribuicoes }: { turmas: Turma[]; atribuicoes: Atr
 
 function BackupsView({ onStatus }: { onStatus: (status: string) => void }) {
   const [backups, setBackups] = useState<BackupArquivo[]>([]);
+  const [arquivoRestauracao, setArquivoRestauracao] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
 
   async function carregarBackups() {
     setLoading(true);
     try {
-      const response = await fetch(BACKUP_API_URL);
+      const response = await fetchComTokenLocal(BACKUP_API_URL);
       if (!response.ok) {
         const data = await response.json().catch(() => null);
         throw new Error(data?.detail ?? "Nao foi possivel carregar backups.");
@@ -931,7 +1369,7 @@ function BackupsView({ onStatus }: { onStatus: (status: string) => void }) {
   async function gerarBackup() {
     setLoading(true);
     try {
-      const response = await fetch(BACKUP_API_URL, { method: "POST" });
+      const response = await fetchComTokenLocal(BACKUP_API_URL, { method: "POST" });
       if (!response.ok) {
         const data = await response.json().catch(() => null);
         throw new Error(data?.detail ?? "Nao foi possivel gerar backup.");
@@ -950,6 +1388,65 @@ function BackupsView({ onStatus }: { onStatus: (status: string) => void }) {
     carregarBackups();
   }, []);
 
+  async function baixarBackup(backup: BackupArquivo) {
+    setLoading(true);
+    try {
+      const response = await fetchComTokenLocal(`${BACKUP_API_URL}/${encodeURIComponent(backup.nome)}`);
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? "Nao foi possivel baixar o backup.");
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = backup.nome;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : "Erro ao baixar backup.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function restaurarBackup() {
+    if (!arquivoRestauracao) {
+      onStatus("Selecione um arquivo .dump para restaurar.");
+      return;
+    }
+    const confirmado = window.confirm(
+      `Restaurar ${arquivoRestauracao.name}? Todos os dados atuais serao substituidos pelos dados do backup.`,
+    );
+    if (!confirmado) {
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const response = await fetchComTokenLocal(`${BACKUP_API_URL}/restore`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Backup-Filename": encodeURIComponent(arquivoRestauracao.name),
+        },
+        body: arquivoRestauracao,
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? "Nao foi possivel restaurar o backup.");
+      }
+      window.alert("Backup restaurado com sucesso. Entre novamente com os dados de acesso presentes no backup.");
+      limparSessaoLocal();
+      window.dispatchEvent(new Event(SESSAO_EXPIRADA_EVENT));
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : "Erro ao restaurar backup.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   return (
     <>
       <section className="panel backup-panel">
@@ -958,7 +1455,7 @@ function BackupsView({ onStatus }: { onStatus: (status: string) => void }) {
           <h2>Backup dos dados</h2>
         </div>
         <p className="panel-note">
-          Gere uma copia completa do banco antes de mudar regras, importar matrizes ou fazer grandes alteracoes.
+          Gere uma copia completa do banco antes de mudar regras, importar ofertas ou fazer grandes alteracoes.
         </p>
         <div className="backup-actions">
           <button className="primary" disabled={loading} onClick={gerarBackup} type="button">
@@ -966,6 +1463,25 @@ function BackupsView({ onStatus }: { onStatus: (status: string) => void }) {
           </button>
           <button className="secondary" disabled={loading} onClick={carregarBackups} type="button">
             <RefreshCw size={16} /> Atualizar lista
+          </button>
+        </div>
+      </section>
+
+      <section className="panel backup-panel">
+        <div className="panel-title">
+          <RotateCcw size={18} />
+          <h2>Restaurar backup</h2>
+        </div>
+        <p className="panel-note">A restauracao substitui todos os dados atuais e cria antes um backup de seguranca.</p>
+        <div className="restore-controls">
+          <input
+            accept=".dump,application/octet-stream"
+            disabled={loading}
+            onChange={(event) => setArquivoRestauracao(event.target.files?.[0] ?? null)}
+            type="file"
+          />
+          <button className="primary" disabled={loading || !arquivoRestauracao} onClick={restaurarBackup} type="button">
+            <RotateCcw size={16} /> {loading ? "Processando..." : "Restaurar backup"}
           </button>
         </div>
       </section>
@@ -992,13 +1508,170 @@ function BackupsView({ onStatus }: { onStatus: (status: string) => void }) {
                   <span>{formatDateTime(backup.criado_em)}</span>
                   <span>{formatBytes(backup.tamanho_bytes)}</span>
                   <span>
-                    <a className="mini-button download-link" href={`${BACKUP_API_URL}/${encodeURIComponent(backup.nome)}`}>
+                    <button className="mini-button download-link" disabled={loading} onClick={() => baixarBackup(backup)} type="button">
                       Baixar
-                    </a>
+                    </button>
                   </span>
                 </div>
               ))}
             </div>
+          </div>
+        )}
+      </section>
+
+    </>
+  );
+}
+
+function CursosView({
+  cursos,
+  onDelete,
+  onSubmit,
+  onUpdate,
+}: {
+  cursos: Curso[];
+  onDelete: DeleteHandler;
+  onSubmit: SubmitHandler;
+  onUpdate: UpdateHandler;
+}) {
+  const [query, setQuery] = useState("");
+  const [statusFiltro, setStatusFiltro] = useState("todos");
+  const [editando, setEditando] = useState<Curso | null>(null);
+  const busca = query.trim().toLowerCase();
+  const cursosFiltrados = cursos.filter((curso) => {
+    const matchBusca = [curso.nome, curso.sigla, curso.observacoes ?? ""].join(" ").toLowerCase().includes(busca);
+    const matchStatus = statusFiltro === "todos" || (statusFiltro === "ativos" ? curso.ativo : !curso.ativo);
+    return matchBusca && matchStatus;
+  });
+
+  return (
+    <>
+      <section className="course-management-layout">
+        <FormPanel title="Novo curso" icon={<School size={18} />}>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              const data = new FormData(form);
+              onSubmit("cursos", form, {
+                nome: data.get("nome"),
+                sigla: data.get("sigla"),
+                ativo: data.get("ativo") === "on",
+                observacoes: data.get("observacoes") || null,
+              });
+            }}
+          >
+            <label className="carga-field">
+              <span>Nome do curso</span>
+              <input name="nome" placeholder="Ex: Administracao" required />
+            </label>
+            <label className="carga-field">
+              <span>Codigo ou sigla</span>
+              <input maxLength={10} name="sigla" placeholder="Ex: E" required />
+            </label>
+            <label className="carga-field">
+              <span>Observacoes</span>
+              <input name="observacoes" placeholder="Informacao opcional" />
+            </label>
+            <label className="checkbox-line">
+              <input defaultChecked name="ativo" type="checkbox" />
+              Curso ativo
+            </label>
+            <button className="primary" type="submit"><Plus size={16} /> Salvar curso</button>
+          </form>
+        </FormPanel>
+
+        <section className="panel course-overview">
+          <div className="panel-title">
+            <School size={18} />
+            <h2>Resumo</h2>
+          </div>
+          <div className="summary-list">
+            <span>{cursos.length} cursos cadastrados</span>
+            <strong>{cursos.filter((curso) => curso.ativo).length} ativos</strong>
+            <span>{cursos.filter((curso) => !curso.ativo).length} inativos</span>
+          </div>
+        </section>
+      </section>
+
+      <section className="course-filter-panel">
+        <div className="search-field">
+          <Search size={18} />
+          <input onChange={(event) => setQuery(event.target.value)} placeholder="Buscar curso ou codigo" value={query} />
+        </div>
+        <select onChange={(event) => setStatusFiltro(event.target.value)} value={statusFiltro}>
+          <option value="todos">Todos os status</option>
+          <option value="ativos">Ativos</option>
+          <option value="inativos">Inativos</option>
+        </select>
+        <span className="filter-count">{cursosFiltrados.length} de {cursos.length}</span>
+      </section>
+
+      <section className="panel wide-panel">
+        <div className="panel-title">
+          <School size={18} />
+          <h2>Cursos cadastrados</h2>
+        </div>
+        {cursos.length === 0 ? (
+          <Empty text="Nenhum curso cadastrado." />
+        ) : cursosFiltrados.length === 0 ? (
+          <Empty text="Nenhum curso encontrado com esses filtros." />
+        ) : (
+          <div className="course-list">
+            {cursosFiltrados.map((curso) => {
+              const estaEditando = editando?.id === curso.id;
+              return (
+                <div className={curso.ativo ? "course-row" : "course-row inactive"} key={curso.id}>
+                  {estaEditando && editando ? (
+                    <form
+                      className="course-edit-form"
+                      onSubmit={async (event) => {
+                        event.preventDefault();
+                        await onUpdate(`cursos/${curso.id}`, {
+                          nome: editando.nome,
+                          sigla: editando.sigla,
+                          ativo: editando.ativo,
+                          observacoes: editando.observacoes ?? null,
+                        });
+                        setEditando(null);
+                      }}
+                    >
+                      <input onChange={(event) => setEditando({...editando, sigla: event.target.value})} value={editando.sigla} />
+                      <input onChange={(event) => setEditando({...editando, nome: event.target.value})} value={editando.nome} />
+                      <input onChange={(event) => setEditando({...editando, observacoes: event.target.value})} placeholder="Observacoes" value={editando.observacoes ?? ""} />
+                      <label className="checkbox-line compact-checkbox">
+                        <input checked={editando.ativo} onChange={(event) => setEditando({...editando, ativo: event.target.checked})} type="checkbox" />
+                        Ativo
+                      </label>
+                      <span className="row-actions">
+                        <button className="mini-button" type="submit">Salvar</button>
+                        <button className="mini-button" onClick={() => setEditando(null)} type="button">Cancelar</button>
+                      </span>
+                    </form>
+                  ) : (
+                    <>
+                      <span className="course-code">{curso.sigla}</span>
+                      <div className="course-main">
+                        <strong>{curso.nome}</strong>
+                        <span>{curso.observacoes || "Sem observacoes"}</span>
+                      </div>
+                      <span className={curso.ativo ? "course-status active" : "course-status"}>{curso.ativo ? "Ativo" : "Inativo"}</span>
+                      <span className="row-actions">
+                        <button
+                          className="mini-button"
+                          onClick={() => onUpdate(`cursos/${curso.id}`, {...curso, ativo: !curso.ativo})}
+                          type="button"
+                        >
+                          {curso.ativo ? "Inativar" : "Ativar"}
+                        </button>
+                        <button className="mini-button" onClick={() => setEditando({...curso})} type="button">Editar</button>
+                        <button className="mini-button danger" onClick={() => onDelete(`cursos/${curso.id}`)} type="button">Excluir</button>
+                      </span>
+                    </>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
@@ -1030,7 +1703,7 @@ function PeriodosLetivosView({
   const codigos = periodosOrdenados.map((periodo) => periodo.codigo);
 
   async function ativarPeriodo(periodo: PeriodoLetivo) {
-    const response = await fetch(`${API_URL}/periodos-letivos/${periodo.id}/ativar`, { method: "POST" });
+    const response = await fetchComTokenLocal(`${API_URL}/periodos-letivos/${periodo.id}/ativar`, { method: "POST" });
     if (!response.ok) {
       window.alert("Nao foi possivel ativar este periodo.");
       return;
@@ -1045,7 +1718,7 @@ function PeriodosLetivosView({
     }
     setAproveitando(true);
     try {
-      const response = await fetch(`${API_URL}/periodos-letivos/aproveitar`, {
+      const response = await fetchComTokenLocal(`${API_URL}/periodos-letivos/aproveitar`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1349,29 +2022,550 @@ function UsuarioRow({
   );
 }
 
+function ModelosMatrizView({
+  cursos,
+  onDelete,
+  onReload,
+  onStatus,
+  onSubmit,
+  onUpdate,
+  periodosLetivos,
+  podeImportar,
+  versoes,
+}: {
+  cursos: Curso[];
+  onDelete: DeleteHandler;
+  onReload: () => Promise<void>;
+  onStatus: (status: string) => void;
+  onSubmit: SubmitHandler;
+  onUpdate: UpdateHandler;
+  periodosLetivos: string[];
+  podeImportar: boolean;
+  versoes: VersaoMatriz[];
+}) {
+  const [editando, setEditando] = useState<VersaoMatriz | null>(null);
+  const [cursoFiltro, setCursoFiltro] = useState("todos");
+  const [matrizImportacaoId, setMatrizImportacaoId] = useState("");
+  const [arquivoImportacao, setArquivoImportacao] = useState<File | null>(null);
+  const [resultadoImportacao, setResultadoImportacao] = useState<ImportacaoMatrizResultado | null>(null);
+  const [importando, setImportando] = useState(false);
+  const [periodoAtivacao, setPeriodoAtivacao] = useState(periodoLetivoPadrao(periodosLetivos));
+  const [matrizPorCurso, setMatrizPorCurso] = useState<Record<number, string>>({});
+  const [anosPorCurso, setAnosPorCurso] = useState<Record<number, number[]>>({});
+  const [ativando, setAtivando] = useState(false);
+  const [erroAtivacao, setErroAtivacao] = useState("");
+  const versoesFiltradas = versoes.filter(
+    (versao) => cursoFiltro === "todos" || String(versao.curso_id) === cursoFiltro
+  );
+  const cursosComMatriz = cursos.filter((curso) => versoes.some((versao) => versao.curso_id === curso.id));
+
+  useEffect(() => {
+    if (matrizImportacaoId && !versoes.some((versao) => String(versao.id) === matrizImportacaoId)) {
+      setMatrizImportacaoId("");
+      setResultadoImportacao(null);
+    }
+  }, [matrizImportacaoId, versoes]);
+
+  useEffect(() => {
+    if (!periodosLetivos.includes(periodoAtivacao)) {
+      setPeriodoAtivacao(periodoLetivoPadrao(periodosLetivos));
+    }
+  }, [periodoAtivacao, periodosLetivos]);
+
+  function versoesDoCurso(cursoId: number) {
+    return versoes.filter((versao) => versao.curso_id === cursoId);
+  }
+
+  function matrizSelecionadaDoCurso(cursoId: number) {
+    const versoesCurso = versoesDoCurso(cursoId);
+    return matrizPorCurso[cursoId] || String(versoesCurso.find((versao) => versao.status === "ativa")?.id ?? versoesCurso[0]?.id ?? "");
+  }
+
+  function alternarAnoCurso(cursoId: number, ano: number) {
+    setAnosPorCurso((atuais) => {
+      const anos = atuais[cursoId] ?? [];
+      return {
+        ...atuais,
+        [cursoId]: anos.includes(ano) ? anos.filter((item) => item !== ano) : [...anos, ano].sort(),
+      };
+    });
+  }
+
+  async function ativarMatrizesNoPeriodo() {
+    setErroAtivacao("");
+    const selecoes = cursosComMatriz
+      .map((curso) => ({
+        matriz_id: Number(matrizSelecionadaDoCurso(curso.id)),
+        anos: anosPorCurso[curso.id] ?? [],
+      }))
+      .filter((selecao) => selecao.matriz_id && selecao.anos.length > 0);
+    if (!periodoAtivacao || selecoes.length === 0) {
+      const mensagem = "Escolha o periodo e marque pelo menos uma serie de uma matriz já importada.";
+      setErroAtivacao(mensagem);
+      onStatus(mensagem);
+      return;
+    }
+    const totalSeries = selecoes.reduce((total, selecao) => total + selecao.anos.length, 0);
+    if (!window.confirm(`Gerar as ofertas de ${totalSeries} series para o periodo ${periodoAtivacao}?`)) {
+      return;
+    }
+    setAtivando(true);
+    try {
+      const response = await fetchComTokenLocal(`${API_URL}/matrizes-versoes/ativar-periodo`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ periodo_letivo: periodoAtivacao, selecoes }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(data?.detail ?? "Nao foi possivel gerar as ofertas do periodo.");
+      }
+      await onReload();
+      onStatus(`${data.ofertas_criadas} ofertas geradas para ${periodoAtivacao}. ${data.ofertas_ignoradas} ja existiam e foram preservadas.`);
+    } catch (error) {
+      const mensagem = error instanceof Error ? error.message : "Erro ao gerar ofertas do periodo.";
+      setErroAtivacao(mensagem);
+      onStatus(mensagem);
+      window.alert(mensagem);
+    } finally {
+      setAtivando(false);
+    }
+  }
+
+  async function baixarModeloMatriz() {
+    setImportando(true);
+    try {
+      const response = await fetchComTokenLocal(`${API_URL}/matrizes-versoes/importacao/modelo`);
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? "Nao foi possivel baixar o modelo da matriz.");
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "modelo-matriz-curricular.xlsx";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : "Erro ao baixar o modelo da matriz.");
+    } finally {
+      setImportando(false);
+    }
+  }
+
+  async function enviarMatriz(path: string) {
+    if (!matrizImportacaoId) {
+      throw new Error("Selecione a matriz que recebera a planilha.");
+    }
+    if (!arquivoImportacao) {
+      throw new Error("Selecione uma planilha .xlsx ou .csv.");
+    }
+    return fetchComTokenLocal(`${API_URL}/matrizes-versoes/${matrizImportacaoId}/importacao${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Import-Filename": encodeURIComponent(arquivoImportacao.name),
+      },
+      body: arquivoImportacao,
+    });
+  }
+
+  async function validarMatriz() {
+    setImportando(true);
+    try {
+      const response = await enviarMatriz("/validar");
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? "Nao foi possivel validar a matriz.");
+      }
+      const data: ImportacaoMatrizResultado = await response.json();
+      setResultadoImportacao(data);
+      onStatus(data.erros.length ? "A planilha possui linhas que precisam ser corrigidas." : "Matriz validada. Confira a previa antes de importar.");
+    } catch (error) {
+      setResultadoImportacao(null);
+      onStatus(error instanceof Error ? error.message : "Erro ao validar a matriz.");
+    } finally {
+      setImportando(false);
+    }
+  }
+
+  async function importarMatriz() {
+    if (!resultadoImportacao || resultadoImportacao.erros.length || !resultadoImportacao.validos.length) {
+      return;
+    }
+    const matriz = versoes.find((versao) => String(versao.id) === matrizImportacaoId);
+    if (!window.confirm(`Importar ${resultadoImportacao.validos.length} componentes para ${matriz?.nome ?? "a matriz selecionada"}?`)) {
+      return;
+    }
+    setImportando(true);
+    try {
+      const response = await enviarMatriz("");
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? "Nao foi possivel importar a matriz.");
+      }
+      const data: { disciplinas_criadas: number; componentes_criados: number; ignorados: unknown[] } = await response.json();
+      await onReload();
+      setArquivoImportacao(null);
+      setResultadoImportacao(null);
+      onStatus(`${data.componentes_criados} componentes importados e ${data.disciplinas_criadas} disciplinas cadastradas.`);
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : "Erro ao importar a matriz.");
+    } finally {
+      setImportando(false);
+    }
+  }
+
+  return (
+    <>
+      <section className="matrix-version-layout">
+        <FormPanel title="Nova versao de matriz" icon={<BookOpen size={18} />}>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              const data = new FormData(form);
+              onSubmit("matrizes-versoes", form, {
+                curso_id: Number(data.get("curso_id")),
+                nome: data.get("nome"),
+                ano_referencia: data.get("ano_referencia") ? Number(data.get("ano_referencia")) : null,
+                status: data.get("status"),
+                observacoes: data.get("observacoes") || null,
+              });
+            }}
+          >
+            <label className="carga-field">
+              <span>Curso</span>
+              <select name="curso_id" defaultValue="" required>
+                <option value="" disabled>Selecione o curso</option>
+                {cursos.map((curso) => (
+                  <option key={curso.id} value={curso.id}>{curso.sigla} - {curso.nome}</option>
+                ))}
+              </select>
+            </label>
+            <div className="inline-fields">
+              <label className="carga-field">
+                <span>Nome da matriz</span>
+                <input name="nome" placeholder="Ex: Matriz nova 2027" required />
+              </label>
+              <label className="carga-field">
+                <span>Ano de referencia</span>
+                <input name="ano_referencia" min="2000" max="2200" placeholder="2027" type="number" />
+              </label>
+            </div>
+            <label className="carga-field">
+              <span>Status</span>
+              <select name="status" defaultValue="rascunho">
+                <option value="rascunho">Rascunho</option>
+                <option value="ativa">Ativa</option>
+                <option value="arquivada">Arquivada</option>
+              </select>
+            </label>
+            <label className="carga-field">
+              <span>Observacoes</span>
+              <input name="observacoes" placeholder="Ex: matriz recebida da SEDUC com adaptacoes da escola" />
+            </label>
+            <button className="primary" type="submit"><Plus size={16} /> Criar matriz</button>
+          </form>
+        </FormPanel>
+
+        <section className="panel matrix-version-overview">
+          <div className="panel-title">
+            <ClipboardList size={18} />
+            <h2>Visao geral</h2>
+          </div>
+          <div className="summary-list">
+            <span>{versoes.length} versao(oes) cadastrada(s)</span>
+            <strong>{versoes.filter((versao) => versao.status === "ativa").length} ativas</strong>
+            <span>{new Set(versoes.map((versao) => versao.curso_id)).size} cursos com matriz</span>
+          </div>
+        </section>
+      </section>
+
+      {podeImportar && (
+        <section className="panel matrix-import-panel">
+          <div className="panel-title">
+            <FileSpreadsheet size={18} />
+            <h2>Importar grade do curso</h2>
+          </div>
+          <p className="panel-note">Baixe o modelo, preencha os seis semestres e valide antes de gravar na matriz escolhida.</p>
+          <div className="matrix-import-controls">
+            <button className="secondary" disabled={importando} onClick={baixarModeloMatriz} type="button">
+              <Download size={16} /> Baixar modelo
+            </button>
+            <select
+              aria-label="Matriz que recebera a planilha"
+              disabled={importando || versoes.length === 0}
+              onChange={(event) => {
+                setMatrizImportacaoId(event.target.value);
+                setResultadoImportacao(null);
+              }}
+              value={matrizImportacaoId}
+            >
+              <option value="">Selecione a matriz de destino</option>
+              {versoes.map((versao) => (
+                <option key={versao.id} value={versao.id}>{versao.curso_sigla} - {versao.nome}</option>
+              ))}
+            </select>
+            <input
+              accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
+              disabled={importando}
+              onChange={(event) => {
+                setArquivoImportacao(event.target.files?.[0] ?? null);
+                setResultadoImportacao(null);
+              }}
+              type="file"
+            />
+            <button className="secondary" disabled={importando || !arquivoImportacao || !matrizImportacaoId} onClick={validarMatriz} type="button">
+              <FileSpreadsheet size={16} /> Validar planilha
+            </button>
+            <button
+              className="primary"
+              disabled={importando || !resultadoImportacao || resultadoImportacao.erros.length > 0 || resultadoImportacao.validos.length === 0}
+              onClick={importarMatriz}
+              type="button"
+            >
+              <Upload size={16} /> Importar {resultadoImportacao?.validos.length ?? 0}
+            </button>
+          </div>
+
+          {resultadoImportacao && (
+            <>
+              <div className="batch-import-result">
+                <span>{resultadoImportacao.total_linhas} linhas</span>
+                <strong>{resultadoImportacao.validos.length} prontas</strong>
+                <span>{resultadoImportacao.validos.filter((item) => item.disciplina_nova).length} novas disciplinas</span>
+                <span>{resultadoImportacao.ignorados.length} ignoradas</span>
+                <span className={resultadoImportacao.erros.length ? "import-error-count" : ""}>{resultadoImportacao.erros.length} erros</span>
+              </div>
+              {resultadoImportacao.validos.length > 0 && (
+                <div className="matrix-import-preview">
+                  <div className="matrix-import-preview-head">
+                    <span>Disciplina</span><span>Etapa</span><span>Aulas</span><span>Cadastro</span>
+                  </div>
+                  {resultadoImportacao.validos.slice(0, 12).map((item) => (
+                    <div className="matrix-import-preview-row" key={`${item.linha}-${item.disciplina}-${item.ano}-${item.semestre}`}>
+                      <span>{item.disciplina}</span>
+                      <span>{item.ano}o ano / {item.semestre}o semestre</span>
+                      <span>{item.aulas_semanais}</span>
+                      <span>{item.disciplina_nova ? "Nova disciplina" : "Ja cadastrada"}</span>
+                    </div>
+                  ))}
+                  {resultadoImportacao.validos.length > 12 && <p className="panel-note">Mais {resultadoImportacao.validos.length - 12} componentes prontos para importar.</p>}
+                </div>
+              )}
+              {resultadoImportacao.erros.length > 0 && (
+                <div className="import-errors">
+                  {resultadoImportacao.erros.slice(0, 10).map((erro) => (
+                    <span key={`${erro.linha}-${erro.nome}`}>Linha {erro.linha}: {erro.mensagem}</span>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
+      <section className="panel matrix-activation-panel">
+        <div className="panel-title">
+          <CalendarDays size={18} />
+          <h2>Gerar oferta para um periodo</h2>
+        </div>
+        <p className="panel-note">Escolha as series que funcionarao no periodo. As disciplinas serao trazidas do semestre correspondente da matriz.</p>
+        <div className="matrix-activation-toolbar">
+          <label className="carga-field">
+            <span>Periodo letivo</span>
+            <select onChange={(event) => setPeriodoAtivacao(event.target.value)} value={periodoAtivacao}>
+              {periodosLetivos.map((periodo) => <option key={periodo} value={periodo}>{periodo}</option>)}
+            </select>
+          </label>
+          <div className="activation-semester-note">
+            <strong>{periodoAtivacao ? `${semestreDoPeriodo(periodoAtivacao)}o semestre` : "Sem periodo"}</strong>
+            <span>Somente esse semestre sera copiado</span>
+          </div>
+        </div>
+
+        {cursosComMatriz.length === 0 ? (
+          <Empty text="Cadastre e importe uma matriz antes de gerar ofertas." />
+        ) : (
+          <div className="matrix-activation-list">
+            {cursosComMatriz.map((curso) => {
+              const anosSelecionados = anosPorCurso[curso.id] ?? [];
+              const versoesCurso = versoesDoCurso(curso.id);
+              const matrizSelecionada = versoesCurso.find(
+                (versao) => String(versao.id) === matrizSelecionadaDoCurso(curso.id)
+              );
+              const matrizVazia = !matrizSelecionada || matrizSelecionada.total_componentes === 0;
+              return (
+                <div className={anosSelecionados.length ? "matrix-activation-row selected" : "matrix-activation-row"} key={curso.id}>
+                  <div className="activation-course">
+                    <strong>{curso.sigla}</strong>
+                    <span>{matrizVazia ? "Importe a planilha antes de selecionar as series" : curso.nome}</span>
+                  </div>
+                  <select
+                    aria-label={`Matriz de ${curso.nome}`}
+                    onChange={(event) => {
+                      setMatrizPorCurso((atuais) => ({...atuais, [curso.id]: event.target.value}));
+                      setAnosPorCurso((atuais) => ({...atuais, [curso.id]: []}));
+                      setErroAtivacao("");
+                    }}
+                    value={matrizSelecionadaDoCurso(curso.id)}
+                  >
+                    {versoesCurso.map((versao) => (
+                      <option key={versao.id} value={versao.id}>{versao.nome} - {labelStatusMatriz(versao.status)}</option>
+                    ))}
+                  </select>
+                  <div className="activation-years" aria-label={`Series ofertadas de ${curso.nome}`}>
+                    {[1, 2, 3].map((ano) => (
+                      <label className={anosSelecionados.includes(ano) ? "active" : ""} key={ano}>
+                        <input
+                          checked={anosSelecionados.includes(ano)}
+                          disabled={matrizVazia}
+                          onChange={() => alternarAnoCurso(curso.id, ano)}
+                          type="checkbox"
+                        />
+                        {ano}o ano
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {erroAtivacao && <div className="activation-error">{erroAtivacao}</div>}
+        <div className="matrix-activation-actions">
+          <span>{Object.values(anosPorCurso).reduce((total, anos) => total + anos.length, 0)} series selecionadas</span>
+          <button
+            className="primary"
+            disabled={ativando || !periodoAtivacao || Object.values(anosPorCurso).every((anos) => anos.length === 0)}
+            onClick={ativarMatrizesNoPeriodo}
+            type="button"
+          >
+            <Plus size={16} /> Gerar ofertas do periodo
+          </button>
+        </div>
+      </section>
+
+      <section className="matrix-version-toolbar">
+        <select aria-label="Filtrar matrizes por curso" onChange={(event) => setCursoFiltro(event.target.value)} value={cursoFiltro}>
+          <option value="todos">Todos os cursos</option>
+          {cursos.map((curso) => (
+            <option key={curso.id} value={curso.id}>{curso.sigla} - {curso.nome}</option>
+          ))}
+        </select>
+        <span className="filter-count">{versoesFiltradas.length} de {versoes.length}</span>
+      </section>
+
+      {versoes.length === 0 ? (
+        <EmptyState title="Nenhuma matriz cadastrada" text="Crie a primeira versao para um dos cursos da escola." />
+      ) : (
+        <section className="matrix-version-grid">
+          {versoesFiltradas.map((versao) => {
+            const estaEditando = editando?.id === versao.id;
+            return (
+              <article className="matrix-version-card" key={versao.id}>
+                {estaEditando && editando ? (
+                  <form
+                    onSubmit={async (event) => {
+                      event.preventDefault();
+                      await onUpdate(`matrizes-versoes/${versao.id}`, {
+                        curso_id: editando.curso_id,
+                        nome: editando.nome,
+                        ano_referencia: editando.ano_referencia ?? null,
+                        status: editando.status,
+                        observacoes: editando.observacoes ?? null,
+                      });
+                      setEditando(null);
+                    }}
+                  >
+                    <select onChange={(event) => setEditando({...editando, curso_id: Number(event.target.value)})} value={editando.curso_id}>
+                      {cursos.map((curso) => <option key={curso.id} value={curso.id}>{curso.sigla} - {curso.nome}</option>)}
+                    </select>
+                    <input onChange={(event) => setEditando({...editando, nome: event.target.value})} value={editando.nome} />
+                    <div className="inline-fields">
+                      <input
+                        min="2000"
+                        max="2200"
+                        onChange={(event) => setEditando({...editando, ano_referencia: event.target.value ? Number(event.target.value) : null})}
+                        placeholder="Ano"
+                        type="number"
+                        value={editando.ano_referencia ?? ""}
+                      />
+                      <select onChange={(event) => setEditando({...editando, status: event.target.value as VersaoMatriz["status"]})} value={editando.status}>
+                        <option value="rascunho">Rascunho</option>
+                        <option value="ativa">Ativa</option>
+                        <option value="arquivada">Arquivada</option>
+                      </select>
+                    </div>
+                    <input onChange={(event) => setEditando({...editando, observacoes: event.target.value})} value={editando.observacoes ?? ""} />
+                    <div className="row-actions">
+                      <button className="mini-button" type="submit">Salvar</button>
+                      <button className="mini-button" onClick={() => setEditando(null)} type="button">Cancelar</button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <div className="matrix-version-card-header">
+                      <div>
+                        <span>{versao.curso_sigla} - {versao.curso_nome}</span>
+                        <h2>{versao.nome}</h2>
+                      </div>
+                      <span className={`matrix-status ${versao.status}`}>{labelStatusMatriz(versao.status)}</span>
+                    </div>
+                    <div className="matrix-version-metrics">
+                      <div><strong>{versao.total_componentes}</strong><span>componentes</span></div>
+                      <div><strong>{versao.semestres_preenchidos}/6</strong><span>semestres</span></div>
+                      <div><strong>{versao.ano_referencia ?? "-"}</strong><span>referencia</span></div>
+                    </div>
+                    {versao.observacoes && <p>{versao.observacoes}</p>}
+                    <div className="row-actions matrix-version-actions">
+                      <button className="mini-button" onClick={() => setEditando({...versao})} type="button">Editar</button>
+                      <button className="mini-button danger" onClick={() => onDelete(`matrizes-versoes/${versao.id}`)} type="button">Excluir</button>
+                    </div>
+                  </>
+                )}
+              </article>
+            );
+          })}
+        </section>
+      )}
+    </>
+  );
+}
+
 function MatrizCurricularView({
   cursos,
   disciplinas,
   matrizCurricular,
   onDelete,
   onSubmit,
+  onUpdate,
+  periodosLetivos,
 }: {
   cursos: Curso[];
   disciplinas: Disciplina[];
   matrizCurricular: MatrizCurricularItem[];
   onDelete: DeleteHandler;
   onSubmit: SubmitHandler;
+  onUpdate: UpdateHandler;
+  periodosLetivos: string[];
 }) {
   const [cursoFiltro, setCursoFiltro] = useState("todos");
   const [anoFiltro, setAnoFiltro] = useState("todos");
-  const [semestreFiltro, setSemestreFiltro] = useState("todos");
+  const [periodoFiltro, setPeriodoFiltro] = useState("todos");
   const [versaoFiltro, setVersaoFiltro] = useState("todos");
   const [query, setQuery] = useState("");
+  const [cursoOferta, setCursoOferta] = useState("");
+  const [periodoOferta, setPeriodoOferta] = useState(periodoLetivoPadrao(periodosLetivos));
   const [disciplinaBusca, setDisciplinaBusca] = useState("");
   const [disciplinaBaseFiltro, setDisciplinaBaseFiltro] = useState("todas");
   const [disciplinasSelecionadas, setDisciplinasSelecionadas] = useState<number[]>([]);
   const [aulasPadrao, setAulasPadrao] = useState("2");
   const [aulasPorDisciplina, setAulasPorDisciplina] = useState<Record<number, string>>({});
+  const [ofertaEditando, setOfertaEditando] = useState<MatrizCurricularItem | null>(null);
 
   const versoes = Array.from(new Set(matrizCurricular.map((item) => item.versao))).sort();
   const disciplinasOrdenadas = [...disciplinas].sort((a, b) => a.nome.localeCompare(b.nome));
@@ -1382,7 +2576,8 @@ function MatrizCurricularView({
       .includes(disciplinaBusca.trim().toLowerCase());
     const matchBase =
       disciplinaBaseFiltro === "todas" || disciplina.base_curricular === disciplinaBaseFiltro;
-    return matchBusca && matchBase;
+    const matchEscopo = cursoOferta !== "todos" || disciplina.base_curricular === "comum";
+    return matchBusca && matchBase && matchEscopo;
   });
   const busca = query.trim().toLowerCase();
   const itensFiltrados = matrizCurricular.filter((item) => {
@@ -1397,9 +2592,9 @@ function MatrizCurricularView({
 
     return (
       texto.includes(busca) &&
-      (cursoFiltro === "todos" || String(item.curso_id) === cursoFiltro) &&
+      (cursoFiltro === "todos" || (cursoFiltro === "global" ? item.curso_id === null : String(item.curso_id) === cursoFiltro)) &&
       (anoFiltro === "todos" || String(item.ano) === anoFiltro) &&
-      (semestreFiltro === "todos" || String(item.semestre) === semestreFiltro) &&
+      (periodoFiltro === "todos" || item.periodo_letivo === periodoFiltro) &&
       (versaoFiltro === "todos" || item.versao === versaoFiltro)
     );
   });
@@ -1419,21 +2614,22 @@ function MatrizCurricularView({
   return (
     <>
       <section className="form-grid compact-form-grid">
-        <FormPanel title="Item da matriz" icon={<ClipboardList size={18} />}>
+        <FormPanel title="Nova oferta" icon={<ClipboardList size={18} />}>
           <form
             onSubmit={async (event) => {
               event.preventDefault();
               const form = event.currentTarget;
               const data = new FormData(form);
               if (disciplinasSelecionadas.length === 0) {
-                window.alert("Marque pelo menos uma disciplina para cadastrar na matriz.");
+                window.alert("Marque pelo menos uma disciplina para cadastrar na oferta.");
                 return;
               }
               await onSubmit("matriz-curricular/lote", form, {
-                curso_id: Number(data.get("curso_id")),
+                curso_id: data.get("curso_id") === "todos" ? null : Number(data.get("curso_id")),
                 ano: Number(data.get("ano")),
-                semestre: Number(data.get("semestre")),
-                versao: data.get("versao") || "Nova",
+                semestre: semestreDoPeriodo(periodoOferta),
+                periodo_letivo: periodoOferta,
+                versao: data.get("versao") || `Ementa ${periodoOferta.split(".")[0]}`,
                 observacoes: data.get("observacoes") || null,
                 disciplinas: disciplinasSelecionadas.map((disciplinaId) => ({
                   disciplina_id: disciplinaId,
@@ -1445,8 +2641,18 @@ function MatrizCurricularView({
             }}
           >
             <div className="inline-fields">
-              <select name="curso_id" required defaultValue="">
+              <select
+                name="curso_id"
+                onChange={(event) => {
+                  setCursoOferta(event.target.value);
+                  setDisciplinasSelecionadas([]);
+                  if (event.target.value === "todos") setDisciplinaBaseFiltro("comum");
+                }}
+                required
+                value={cursoOferta}
+              >
                 <option value="" disabled>Curso</option>
+                <option value="todos">Todos os cursos - base comum</option>
                 {cursos.map((curso) => (
                   <option key={curso.id} value={curso.id}>{curso.sigla} - {curso.nome}</option>
                 ))}
@@ -1458,9 +2664,14 @@ function MatrizCurricularView({
               </select>
             </div>
             <div className="inline-fields">
-              <select name="semestre" defaultValue="1">
-                <option value="1">1o semestre</option>
-                <option value="2">2o semestre</option>
+              <select
+                name="periodo_letivo"
+                onChange={(event) => setPeriodoOferta(event.target.value)}
+                value={periodoOferta}
+              >
+                {periodosLetivos.map((periodo) => (
+                  <option key={periodo} value={periodo}>Periodo {periodo}</option>
+                ))}
               </select>
               <input
                 min="1"
@@ -1475,7 +2686,7 @@ function MatrizCurricularView({
               <div className="search-field matrix-discipline-search">
                 <Search size={18} />
                 <input
-                  aria-label="Buscar disciplina para matriz"
+                  aria-label="Buscar disciplina para oferta"
                   onChange={(event) => setDisciplinaBusca(event.target.value)}
                   placeholder="Buscar disciplina"
                   value={disciplinaBusca}
@@ -1536,9 +2747,9 @@ function MatrizCurricularView({
                 )}
               </div>
             </div>
-            <input name="versao" placeholder="Versao da matriz, ex: Nova 2026 ou Antiga" defaultValue="Nova 2026" />
+            <input name="versao" placeholder="Referencia da ementa, ex: Ementa 2027" defaultValue="Ementa vigente" />
             <input name="observacoes" placeholder="Observacoes ou substituicoes da escola" />
-            <button className="primary" type="submit"><Plus size={16} /> Salvar na matriz</button>
+            <button className="primary" type="submit"><Plus size={16} /> Salvar oferta</button>
           </form>
         </FormPanel>
 
@@ -1550,7 +2761,7 @@ function MatrizCurricularView({
           <div className="summary-list">
             <span>{itensFiltrados.length} componentes</span>
             <strong>{totalAulas} aulas semanais</strong>
-            <span>{versoes.length || 1} versao(oes) de matriz</span>
+            <span>{versoes.length || 1} referencia(s) de ementa</span>
           </div>
         </section>
       </section>
@@ -1559,7 +2770,7 @@ function MatrizCurricularView({
         <div className="search-field">
           <Search size={18} />
           <input
-            aria-label="Buscar matriz curricular"
+            aria-label="Buscar oferta curricular"
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Buscar disciplina, curso, base ou observacao"
             value={query}
@@ -1567,6 +2778,7 @@ function MatrizCurricularView({
         </div>
         <select aria-label="Filtrar curso" onChange={(event) => setCursoFiltro(event.target.value)} value={cursoFiltro}>
           <option value="todos">Todos os cursos</option>
+          <option value="global">Todos os cursos - base comum</option>
           {cursos.map((curso) => (
             <option key={curso.id} value={curso.id}>{curso.sigla} - {curso.nome}</option>
           ))}
@@ -1577,13 +2789,14 @@ function MatrizCurricularView({
           <option value="2">2o ano</option>
           <option value="3">3o ano</option>
         </select>
-        <select aria-label="Filtrar semestre" onChange={(event) => setSemestreFiltro(event.target.value)} value={semestreFiltro}>
-          <option value="todos">Todos os semestres</option>
-          <option value="1">1o semestre</option>
-          <option value="2">2o semestre</option>
+        <select aria-label="Filtrar periodo" onChange={(event) => setPeriodoFiltro(event.target.value)} value={periodoFiltro}>
+          <option value="todos">Todos os periodos</option>
+          {periodosLetivos.map((periodo) => (
+            <option key={periodo} value={periodo}>{periodo}</option>
+          ))}
         </select>
-        <select aria-label="Filtrar versao" onChange={(event) => setVersaoFiltro(event.target.value)} value={versaoFiltro}>
-          <option value="todos">Todas as versoes</option>
+        <select aria-label="Filtrar referencia" onChange={(event) => setVersaoFiltro(event.target.value)} value={versaoFiltro}>
+          <option value="todos">Todas as referencias</option>
           {versoes.map((versao) => (
             <option key={versao} value={versao}>{versao}</option>
           ))}
@@ -1594,10 +2807,10 @@ function MatrizCurricularView({
       <section className="panel wide-panel">
         <div className="panel-title">
           <ClipboardList size={18} />
-          <h2>Componentes da matriz</h2>
+          <h2>Ofertas cadastradas</h2>
         </div>
         {matrizCurricular.length === 0 ? (
-          <Empty text="Cadastre os componentes da matriz curricular para usar como base das cargas." />
+          <Empty text="Cadastre as disciplinas oferecidas por curso, serie e periodo." />
         ) : itensFiltrados.length === 0 ? (
           <Empty text="Nenhum componente encontrado com esses filtros." />
         ) : (
@@ -1606,29 +2819,108 @@ function MatrizCurricularView({
               <div className="matrix-table-head">
                 <span>Curso</span>
                 <span>Ano</span>
-                <span>Semestre</span>
+                <span>Periodo</span>
                 <span>Disciplina</span>
                 <span>Base</span>
                 <span>Aulas</span>
-                <span>Versao</span>
+                <span>Referencia</span>
                 <span>Acoes</span>
               </div>
-              {itensFiltrados.map((item) => (
-                <div className="matrix-table-row" key={item.id}>
-                  <span>{item.curso_sigla} - {item.curso_nome}</span>
-                  <span>{item.ano}o</span>
-                  <span>{item.semestre}o</span>
-                  <span>{item.disciplina_nome}</span>
-                  <span>{labelBase(item.base_curricular)}</span>
-                  <span>{item.aulas_semanais}</span>
-                  <span>{item.versao}</span>
-                  <span>
-                    <button className="mini-button danger" onClick={() => onDelete(`matriz-curricular/${item.id}`)} type="button">
-                      Excluir
-                    </button>
-                  </span>
-                </div>
-              ))}
+              {itensFiltrados.map((item) => {
+                const editando = ofertaEditando?.id === item.id;
+                const disciplinaEditando = disciplinas.find((disciplina) => disciplina.id === ofertaEditando?.disciplina_id);
+                return (
+                  <div className={editando ? "matrix-table-row matrix-table-editing" : "matrix-table-row"} key={item.id}>
+                    {editando && ofertaEditando ? (
+                      <>
+                        <select
+                          aria-label="Curso da oferta"
+                          onChange={(event) => setOfertaEditando({
+                            ...ofertaEditando,
+                            curso_id: event.target.value === "todos" ? null : Number(event.target.value),
+                          })}
+                          value={ofertaEditando.curso_id ?? "todos"}
+                        >
+                          <option value="todos">Todos os cursos</option>
+                          {cursos.map((curso) => <option key={curso.id} value={curso.id}>{curso.sigla} - {curso.nome}</option>)}
+                        </select>
+                        <select
+                          aria-label="Serie da oferta"
+                          onChange={(event) => setOfertaEditando({...ofertaEditando, ano: Number(event.target.value)})}
+                          value={ofertaEditando.ano}
+                        >
+                          <option value="1">1o</option><option value="2">2o</option><option value="3">3o</option>
+                        </select>
+                        <select
+                          aria-label="Periodo da oferta"
+                          onChange={(event) => setOfertaEditando({
+                            ...ofertaEditando,
+                            periodo_letivo: event.target.value,
+                            semestre: Number(semestreDoPeriodo(event.target.value)),
+                          })}
+                          value={ofertaEditando.periodo_letivo}
+                        >
+                          {periodosLetivos.map((periodo) => <option key={periodo} value={periodo}>{periodo}</option>)}
+                        </select>
+                        <select
+                          aria-label="Disciplina da oferta"
+                          onChange={(event) => setOfertaEditando({...ofertaEditando, disciplina_id: Number(event.target.value)})}
+                          value={ofertaEditando.disciplina_id}
+                        >
+                          {disciplinas.map((disciplina) => <option key={disciplina.id} value={disciplina.id}>{disciplina.nome}</option>)}
+                        </select>
+                        <span>{labelBase(disciplinaEditando?.base_curricular ?? ofertaEditando.base_curricular)}</span>
+                        <input
+                          aria-label="Aulas semanais da oferta"
+                          min="1"
+                          onChange={(event) => setOfertaEditando({...ofertaEditando, aulas_semanais: Number(event.target.value)})}
+                          type="number"
+                          value={ofertaEditando.aulas_semanais}
+                        />
+                        <input
+                          aria-label="Referencia da oferta"
+                          onChange={(event) => setOfertaEditando({...ofertaEditando, versao: event.target.value})}
+                          value={ofertaEditando.versao}
+                        />
+                        <span className="row-actions">
+                          <button
+                            className="mini-button"
+                            onClick={async () => {
+                              await onUpdate(`matriz-curricular/${item.id}`, {
+                                curso_id: ofertaEditando.curso_id,
+                                ano: ofertaEditando.ano,
+                                semestre: semestreDoPeriodo(ofertaEditando.periodo_letivo),
+                                disciplina_id: ofertaEditando.disciplina_id,
+                                aulas_semanais: ofertaEditando.aulas_semanais,
+                                periodo_letivo: ofertaEditando.periodo_letivo,
+                                versao: ofertaEditando.versao,
+                                observacoes: ofertaEditando.observacoes ?? null,
+                              });
+                              setOfertaEditando(null);
+                            }}
+                            type="button"
+                          >Salvar</button>
+                          <button className="mini-button" onClick={() => setOfertaEditando(null)} type="button">Cancelar</button>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{item.curso_id === null ? item.curso_nome : `${item.curso_sigla} - ${item.curso_nome}`}</span>
+                        <span>{item.ano}o</span>
+                        <span>{item.periodo_letivo}</span>
+                        <span>{item.disciplina_nome}</span>
+                        <span>{labelBase(item.base_curricular)}</span>
+                        <span>{item.aulas_semanais}</span>
+                        <span>{item.versao}</span>
+                        <span className="row-actions">
+                          <button className="mini-button" onClick={() => setOfertaEditando({...item})} type="button">Editar</button>
+                          <button className="mini-button danger" onClick={() => onDelete(`matriz-curricular/${item.id}`)} type="button">Excluir</button>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1644,6 +2936,8 @@ function AtividadesView({
   onDelete,
   onEdit,
   onSubmit,
+  onUpdate,
+  tiposAtividade,
 }: {
   atividades: AtividadeForaSala[];
   periodosLetivos: string[];
@@ -1651,16 +2945,229 @@ function AtividadesView({
   onDelete: DeleteHandler;
   onEdit: (editing: EditingState) => void;
   onSubmit: SubmitHandler;
+  onUpdate: UpdateHandler;
+  tiposAtividade: TipoAtividade[];
 }) {
   const [periodoLetivo, setPeriodoLetivo] = useState(periodoLetivoPadrao(periodosLetivos));
+  const [tipoEditando, setTipoEditando] = useState<TipoAtividade | null>(null);
+  const [tiposAbertos, setTiposAbertos] = useState(false);
+  const [professorGradeId, setProfessorGradeId] = useState("");
+  const [periodoGrade, setPeriodoGrade] = useState(periodoLetivoPadrao(periodosLetivos));
+  const [atividadeGradeId, setAtividadeGradeId] = useState("");
+  const [gradeIndividual, setGradeIndividual] = useState<GradeIndividualProfessor | null>(null);
+  const [gradeIndividualLoading, setGradeIndividualLoading] = useState(false);
+  const [mensagemGradeIndividual, setMensagemGradeIndividual] = useState("Selecione um professor para montar o horario individual.");
   const semestre = semestreDoPeriodo(periodoLetivo);
+  const tiposAtivos = tiposAtividade.filter((tipo) => tipo.ativo);
   const totalPorProfessor = atividades.reduce<Record<number, number>>((mapa, atividade) => {
     mapa[atividade.professor_id] = (mapa[atividade.professor_id] ?? 0) + atividade.aulas_semanais;
     return mapa;
   }, {});
+  const atividadesDoProfessor = atividades.filter(
+    (atividade) => String(atividade.professor_id) === professorGradeId && periodoDaEntidade(atividade) === periodoGrade
+  );
+  const aulasPorSlot = new Map(
+    (gradeIndividual?.aulas ?? []).map((aula) => [`${aula.dia_semana}-${aula.periodo}`, aula])
+  );
+  const atividadesPorSlot = new Map(
+    (gradeIndividual?.atividades ?? []).map((atividade) => [`${atividade.dia_semana}-${atividade.periodo}`, atividade])
+  );
+  const usoPorAtividade = (gradeIndividual?.atividades ?? []).reduce<Record<number, number>>((mapa, alocacao) => {
+    mapa[alocacao.atividade_id] = (mapa[alocacao.atividade_id] ?? 0) + 1;
+    return mapa;
+  }, {});
+
+  useEffect(() => {
+    if (!professorGradeId && professores.length > 0) {
+      const professorInicial = professores.find((professor) => professor.nome.trim().toUpperCase() !== "A DEFINIR") ?? professores[0];
+      setProfessorGradeId(String(professorInicial.id));
+    }
+  }, [professorGradeId, professores]);
+
+  useEffect(() => {
+    if (!periodosLetivos.includes(periodoGrade)) {
+      setPeriodoGrade(periodoLetivoPadrao(periodosLetivos));
+    }
+  }, [periodoGrade, periodosLetivos]);
+
+  useEffect(() => {
+    if (!professorGradeId || !periodoGrade) {
+      setGradeIndividual(null);
+      return;
+    }
+    carregarGradeIndividual();
+  }, [professorGradeId, periodoGrade]);
+
+  async function carregarGradeIndividual() {
+    if (!professorGradeId || !periodoGrade) return;
+    setGradeIndividualLoading(true);
+    try {
+      const response = await fetchComTokenLocal(
+        `${API_URL}/professores/${professorGradeId}/grade-individual?periodo_letivo=${encodeURIComponent(periodoGrade)}`
+      );
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(data?.detail ?? "Nao foi possivel carregar a grade individual.");
+      }
+      setGradeIndividual(data);
+      setMensagemGradeIndividual(
+        data.horario_nome
+          ? `Aulas carregadas de ${data.horario_nome}. Selecione uma atividade e clique em um horario livre.`
+          : "Nenhum horario geral salvo neste periodo. As atividades podem ser distribuidas, mas conflitos futuros serao sinalizados."
+      );
+    } catch (error) {
+      setGradeIndividual(null);
+      setMensagemGradeIndividual(error instanceof Error ? error.message : "Erro ao carregar a grade individual.");
+    } finally {
+      setGradeIndividualLoading(false);
+    }
+  }
+
+  async function alocarAtividade(dia: string, aula: number) {
+    if (!atividadeGradeId) {
+      setMensagemGradeIndividual("Selecione uma atividade antes de clicar na grade.");
+      return;
+    }
+    const atividadeSelecionada = atividadesDoProfessor.find(
+      (atividade) => String(atividade.id) === atividadeGradeId
+    );
+    const aulasJaDistribuidas = atividadeSelecionada ? usoPorAtividade[atividadeSelecionada.id] ?? 0 : 0;
+    setGradeIndividualLoading(true);
+    try {
+      const response = await fetchComTokenLocal(`${API_URL}/atividades/${atividadeGradeId}/alocacoes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dia_semana: dia,
+          periodo: aula,
+          horario_id: gradeIndividual?.horario_id ?? null,
+        }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(data?.detail ?? "Nao foi possivel distribuir a atividade.");
+      }
+      await carregarGradeIndividual();
+      if (atividadeSelecionada && aulasJaDistribuidas + 1 >= atividadeSelecionada.aulas_semanais) {
+        setAtividadeGradeId("");
+      }
+      setMensagemGradeIndividual(`${data.tipo_nome} adicionada em ${dia}, ${aula}a aula.`);
+    } catch (error) {
+      setMensagemGradeIndividual(error instanceof Error ? error.message : "Erro ao distribuir atividade.");
+    } finally {
+      setGradeIndividualLoading(false);
+    }
+  }
+
+  async function removerAtividade(alocacao: AlocacaoAtividade) {
+    if (!window.confirm(`Remover ${alocacao.tipo_nome} de ${alocacao.dia_semana}, ${alocacao.periodo}a aula?`)) return;
+    setGradeIndividualLoading(true);
+    try {
+      const response = await fetchComTokenLocal(`${API_URL}/atividades/${alocacao.atividade_id}/alocacoes/${alocacao.id}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.detail ?? "Nao foi possivel remover a atividade da grade.");
+      }
+      await carregarGradeIndividual();
+      setMensagemGradeIndividual("Atividade removida da grade individual.");
+    } catch (error) {
+      setMensagemGradeIndividual(error instanceof Error ? error.message : "Erro ao remover atividade.");
+    } finally {
+      setGradeIndividualLoading(false);
+    }
+  }
 
   return (
     <>
+      <section className={tiposAbertos ? "panel activity-types-panel open" : "panel activity-types-panel"}>
+        <div className="activity-types-header">
+          <div className="panel-title">
+            <ClipboardList size={18} />
+            <h2>Tipos de atividade</h2>
+          </div>
+          <div className="activity-types-header-actions">
+            <span>{tiposAtivos.length} ativos</span>
+            <button
+              aria-expanded={tiposAbertos}
+              aria-label={tiposAbertos ? "Recolher tipos de atividade" : "Expandir tipos de atividade"}
+              className="secondary icon-button"
+              onClick={() => setTiposAbertos((aberto) => !aberto)}
+              title={tiposAbertos ? "Recolher" : "Expandir"}
+              type="button"
+            >
+              {tiposAbertos ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+            </button>
+          </div>
+        </div>
+        {tiposAbertos && (
+          <div className="activity-types-content">
+            <p className="panel-note">Cadastre aqui as atividades que poderao ser atribuidas aos professores.</p>
+            <form
+              className="activity-type-create"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                const form = event.currentTarget;
+                const data = new FormData(form);
+                await onSubmit("tipos-atividade", form, { nome: data.get("nome"), ativo: true });
+              }}
+            >
+              <input name="nome" placeholder="Nome da nova atividade" required />
+              <button className="primary" type="submit"><Plus size={16} /> Cadastrar tipo</button>
+            </form>
+            <div className="activity-type-list">
+              {tiposAtividade.map((tipo) => (
+                <div className={tipo.ativo ? "activity-type-row" : "activity-type-row inactive"} key={tipo.id}>
+                  {tipoEditando?.id === tipo.id ? (
+                    <form
+                      className="activity-type-edit"
+                      onSubmit={async (event) => {
+                        event.preventDefault();
+                        await onUpdate(`tipos-atividade/${tipo.id}`, {
+                          nome: tipoEditando.nome,
+                          ativo: tipoEditando.ativo,
+                        });
+                        setTipoEditando(null);
+                      }}
+                    >
+                      <input
+                        aria-label="Nome do tipo de atividade"
+                        onChange={(event) => setTipoEditando({...tipoEditando, nome: event.target.value})}
+                        required
+                        value={tipoEditando.nome}
+                      />
+                      <span className="row-actions">
+                        <button className="mini-button" type="submit">Salvar</button>
+                        <button className="mini-button" onClick={() => setTipoEditando(null)} type="button">Cancelar</button>
+                      </span>
+                    </form>
+                  ) : (
+                    <>
+                      <div>
+                        <strong>{tipo.nome}</strong>
+                        <span>{tipo.ativo ? "Disponivel para novos cadastros" : "Inativo"}</span>
+                      </div>
+                      <span className="row-actions">
+                        <button className="mini-button" onClick={() => setTipoEditando({...tipo})} type="button">Editar</button>
+                        <button
+                          className="mini-button"
+                          onClick={() => onUpdate(`tipos-atividade/${tipo.id}`, { nome: tipo.nome, ativo: !tipo.ativo })}
+                          type="button"
+                        >
+                          {tipo.ativo ? "Inativar" : "Ativar"}
+                        </button>
+                        <button className="mini-button danger" onClick={() => onDelete(`tipos-atividade/${tipo.id}`)} type="button">Excluir</button>
+                      </span>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
       <section className="form-grid activity-form-grid">
         <FormPanel title="Atividade fora de sala" icon={<ClipboardList size={18} />}>
           <form
@@ -1684,9 +3191,9 @@ function AtividadesView({
                 <option key={professor.id} value={professor.id}>{labelProfessor(professor)}</option>
               ))}
             </select>
-            <select name="tipo" required defaultValue="planejamento_individual">
-              {tiposAtividade.map((tipo) => (
-                <option key={tipo.value} value={tipo.value}>{tipo.label}</option>
+            <select name="tipo" required defaultValue={tiposAtivos[0]?.codigo ?? ""}>
+              {tiposAtivos.map((tipo) => (
+                <option key={tipo.id} value={tipo.codigo}>{tipo.nome}</option>
               ))}
             </select>
             <div className="inline-fields">
@@ -1698,7 +3205,7 @@ function AtividadesView({
               </select>
             </div>
             <input name="observacoes" placeholder="Observacoes, turma PPDT, dia desejado..." />
-            <button className="primary" type="submit"><Plus size={16} /> Salvar atividade</button>
+            <button className="primary" disabled={tiposAtivos.length === 0} type="submit"><Plus size={16} /> Salvar atividade</button>
           </form>
         </FormPanel>
 
@@ -1747,7 +3254,7 @@ function AtividadesView({
             {atividades.map((atividade) => (
               <div className="activity-table-row" key={atividade.id}>
                 <span>{atividade.professor_nome}</span>
-                <span>{labelTipoAtividade(atividade.tipo)}</span>
+                <span>{labelTipoAtividade(atividade.tipo, tiposAtividade)}</span>
                 <span>{atividade.aulas_semanais}</span>
                 <span>{periodoDaEntidade(atividade)}</span>
                 <span>{atividade.observacoes || "-"}</span>
@@ -1761,6 +3268,177 @@ function AtividadesView({
             ))}
           </div>
         )}
+      </section>
+
+      <section className="panel individual-schedule-panel">
+        <div className="panel-title">
+          <CalendarDays size={18} />
+          <h2>Horario individual do professor</h2>
+        </div>
+        <div className="individual-schedule-controls">
+          <label className="carga-field">
+            <span>Professor</span>
+            <select
+              onChange={(event) => {
+                setProfessorGradeId(event.target.value);
+                setAtividadeGradeId("");
+              }}
+              value={professorGradeId}
+            >
+              <option value="">Selecione o professor</option>
+              {professores.map((professor) => (
+                <option key={professor.id} value={professor.id}>{labelProfessor(professor)}</option>
+              ))}
+            </select>
+          </label>
+          <label className="carga-field">
+            <span>Periodo letivo</span>
+            <select
+              onChange={(event) => {
+                setPeriodoGrade(event.target.value);
+                setAtividadeGradeId("");
+              }}
+              value={periodoGrade}
+            >
+              {periodosLetivos.map((periodo) => (
+                <option key={periodo} value={periodo}>{periodo}</option>
+              ))}
+            </select>
+          </label>
+          <label className="carga-field individual-activity-select">
+            <span>Atividade para distribuir</span>
+            <select
+              disabled={atividadesDoProfessor.length === 0}
+              onChange={(event) => setAtividadeGradeId(event.target.value)}
+              value={atividadeGradeId}
+            >
+              <option value="">Selecione a atividade</option>
+              {atividadesDoProfessor.map((atividade) => {
+                const usadas = usoPorAtividade[atividade.id] ?? 0;
+                const restantes = Math.max(atividade.aulas_semanais - usadas, 0);
+                return (
+                  <option disabled={restantes === 0} key={atividade.id} value={atividade.id}>
+                    {labelTipoAtividade(atividade.tipo, tiposAtividade)} - {restantes} de {atividade.aulas_semanais} pendentes
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+          <button
+            className="secondary icon-button"
+            disabled={gradeIndividualLoading || !professorGradeId}
+            onClick={carregarGradeIndividual}
+            title="Atualizar grade individual"
+            type="button"
+          >
+            <RefreshCw size={18} />
+          </button>
+        </div>
+
+        <div className="individual-schedule-message">
+          <span>{mensagemGradeIndividual}</span>
+          {gradeIndividual?.horario_nome && <strong>Fonte: {gradeIndividual.horario_nome}</strong>}
+        </div>
+
+        {gradeIndividual?.conflitos.length ? (
+          <div className="individual-conflicts">
+            {gradeIndividual.conflitos.map((conflito) => <span key={conflito}>{conflito}</span>)}
+          </div>
+        ) : null}
+
+        <div className="individual-schedule-layout">
+          <div className="individual-grid-scroll">
+            <div className="individual-grid">
+              <div className="individual-grid-head"><span>Aula</span></div>
+              {DIAS_SEMANA.map((dia) => <div className="individual-grid-head" key={dia}><span>{dia}</span></div>)}
+              {PERIODOS.map((aula) => (
+                <div className="individual-grid-row" key={aula}>
+                  <div className="individual-period-label">{aula}a</div>
+                  {DIAS_SEMANA.map((dia) => {
+                    const chave = `${dia}-${aula}`;
+                    const aulaRegular = aulasPorSlot.get(chave);
+                    const atividade = atividadesPorSlot.get(chave);
+                    if (aulaRegular) {
+                      return (
+                        <button className="individual-slot class-filled" disabled key={chave} type="button">
+                          <strong>{aulaRegular.disciplina_nome}</strong>
+                          <span>{aulaRegular.turma_nome}</span>
+                          <small>Aula</small>
+                        </button>
+                      );
+                    }
+                    if (atividade) {
+                      return (
+                        <button
+                          className="individual-slot activity-filled"
+                          disabled={gradeIndividualLoading}
+                          key={chave}
+                          onClick={() => removerAtividade(atividade)}
+                          title="Clique para remover esta atividade"
+                          type="button"
+                        >
+                          <strong>{atividade.tipo_nome}</strong>
+                          <span>Atividade fora de sala</span>
+                          <small>Remover</small>
+                        </button>
+                      );
+                    }
+                    return (
+                      <button
+                        className="individual-slot free"
+                        disabled={gradeIndividualLoading || !atividadeGradeId}
+                        key={chave}
+                        onClick={() => alocarAtividade(dia, aula)}
+                        title={atividadeGradeId ? "Adicionar atividade neste horario" : "Selecione uma atividade"}
+                        type="button"
+                      >
+                        <Plus size={16} />
+                        <span>Livre</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <aside className="individual-activity-progress">
+            <div className="panel-title">
+              <ClipboardList size={17} />
+              <h3>Carga das atividades</h3>
+            </div>
+            {atividadesDoProfessor.length === 0 ? (
+              <Empty text="Nenhuma atividade cadastrada para este professor e periodo." />
+            ) : (
+              <div className="individual-progress-list">
+                {atividadesDoProfessor.map((atividade) => {
+                  const usadas = usoPorAtividade[atividade.id] ?? 0;
+                  const completa = usadas >= atividade.aulas_semanais;
+                  return (
+                    <button
+                      className={String(atividade.id) === atividadeGradeId ? "individual-progress-row selected" : "individual-progress-row"}
+                      disabled={completa}
+                      key={atividade.id}
+                      onClick={() => setAtividadeGradeId(String(atividade.id))}
+                      type="button"
+                    >
+                      <span>
+                        <strong>{labelTipoAtividade(atividade.tipo, tiposAtividade)}</strong>
+                        <small>{completa ? "Carga completa" : `${atividade.aulas_semanais - usadas} pendentes`}</small>
+                      </span>
+                      <b>{usadas}/{atividade.aulas_semanais}</b>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div className="individual-legend">
+              <span><i className="legend-class" /> Aula da grade geral</span>
+              <span><i className="legend-activity" /> Atividade fora de sala</span>
+              <span><i className="legend-free" /> Horario livre</span>
+            </div>
+          </aside>
+        </div>
       </section>
     </>
   );
@@ -1856,7 +3534,7 @@ function TurmaGradeView({
           disabled={Object.keys(grade).length === 0} 
           onClick={async () => {
             const gradePayload = Object.fromEntries(Object.entries(grade).map(([key, atribuicao]) => [key, atribuicao.id]));
-            const response = await fetch(`${API_URL}/horarios-pdf/turma`, {
+            const response = await fetchComTokenLocal(`${API_URL}/horarios-pdf/turma`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -2175,7 +3853,7 @@ function GradeView({
     const path = horarioAlvo ? `${API_URL}/horarios/${horarioAlvo.id}` : `${API_URL}/horarios`;
     const method = horarioAlvo ? "PUT" : "POST";
 
-    const response = await fetch(path, {
+    const response = await fetchComTokenLocal(path, {
       method,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2209,7 +3887,7 @@ function GradeView({
 
   async function gerarPdfHorario() {
     const gradePayload = Object.fromEntries(Object.entries(grade).map(([key, atribuicao]) => [key, atribuicao.id]));
-    const response = await fetch(`${API_URL}/horarios-pdf`, {
+    const response = await fetchComTokenLocal(`${API_URL}/horarios-pdf`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2254,7 +3932,7 @@ function GradeView({
 
   async function baixarPdfEspecifico(tipo: "turma" | "professor", extra: Record<string, number>, filename: string) {
     const gradePayload = Object.fromEntries(Object.entries(grade).map(([key, atribuicao]) => [key, atribuicao.id]));
-    const response = await fetch(`${API_URL}/horarios-pdf/${tipo}`, {
+    const response = await fetchComTokenLocal(`${API_URL}/horarios-pdf/${tipo}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2319,7 +3997,7 @@ function GradeView({
     const nome = horario?.nome ?? "este horario";
     if (!window.confirm(`Excluir o modelo "${nome}"? Essa acao nao pode ser desfeita.`)) return;
 
-    const response = await fetch(`${API_URL}/horarios/${horarioSelecionadoId}`, { method: "DELETE" });
+    const response = await fetchComTokenLocal(`${API_URL}/horarios/${horarioSelecionadoId}`, { method: "DELETE" });
     if (!response.ok) {
       setMensagemGrade("Nao foi possivel excluir o horario salvo.");
       return;
@@ -2995,6 +4673,125 @@ function TurmaForm({ cursos, onSubmit }: { cursos: Curso[]; onSubmit: SubmitHand
   );
 }
 
+function DisciplinaOfertadaPicker({
+  disciplinas,
+  selecionada,
+  onSelect,
+}: {
+  disciplinas: Disciplina[];
+  selecionada: Disciplina | undefined;
+  onSelect: (id: string) => void;
+}) {
+  const [aberto, setAberto] = useState(false);
+  const [busca, setBusca] = useState("");
+  const [base, setBase] = useState("todas");
+  const id = useId();
+  const botao = useRef<HTMLButtonElement>(null);
+  const primeiraOpcao = useRef<HTMLButtonElement>(null);
+  const normalizar = (texto: string) => texto.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const termo = normalizar(busca.trim());
+  const resultados = disciplinas.filter((disciplina) =>
+    (base === "todas" || disciplina.base_curricular === base) && normalizar(disciplina.nome).includes(termo)
+  );
+
+  function fechar() {
+    setAberto(false);
+    botao.current?.focus();
+  }
+
+  function selecionar(disciplina: Disciplina) {
+    onSelect(String(disciplina.id));
+    fechar();
+  }
+
+  return (
+    <div
+      className="carga-field carga-discipline-picker"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setAberto(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && aberto) {
+          event.preventDefault();
+          fechar();
+        }
+      }}
+    >
+      <span id={id + "-label"}>Disciplina ofertada</span>
+      <button
+        aria-controls={aberto ? id + "-options" : undefined}
+        aria-expanded={aberto && disciplinas.length > 0}
+        aria-labelledby={id + "-label " + id + "-value"}
+        className="carga-discipline-trigger"
+        disabled={disciplinas.length === 0}
+        onClick={() => {
+          if (aberto) fechar();
+          else {
+            setBusca("");
+            setAberto(true);
+          }
+        }}
+        ref={botao}
+        type="button"
+      >
+        <span id={id + "-value"}>
+          {selecionada ? `${selecionada.nome} - ${labelBase(selecionada.base_curricular)}`
+            : disciplinas.length ? "Selecione a disciplina" : "Selecione turma(s) com oferta"}
+        </span>
+        <ChevronDown aria-hidden="true" size={16} />
+      </button>
+      {aberto && disciplinas.length > 0 && (
+        <div className="carga-discipline-popover" id={id + "-options"}>
+          <div className="search-field">
+            <Search aria-hidden="true" size={16} />
+            <input
+              aria-label="Buscar disciplina pelo nome"
+              autoFocus
+              onChange={(event) => setBusca(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  if (resultados.length === 1) selecionar(resultados[0]);
+                  else primeiraOpcao.current?.focus();
+                } else if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  primeiraOpcao.current?.focus();
+                }
+              }}
+              placeholder="Buscar disciplina"
+              type="search"
+              value={busca}
+            />
+          </div>
+          <div aria-label="Base curricular" className="carga-discipline-bases" role="group">
+            {[["todas", "Todas"], ["comum", "Comum"], ["tecnica", "Técnica"]].map(([valor, rotulo]) => (
+              <button aria-pressed={base === valor} key={valor} onClick={() => setBase(valor)} type="button">
+                {rotulo}
+              </button>
+            ))}
+          </div>
+          {resultados.length ? (
+            <div className="carga-discipline-options">
+              {resultados.map((disciplina, index) => (
+                <button
+                  aria-current={selecionada?.id === disciplina.id ? "true" : undefined}
+                  key={disciplina.id}
+                  onClick={() => selecionar(disciplina)}
+                  ref={index === 0 ? primeiraOpcao : undefined}
+                  type="button"
+                >
+                  <span>{disciplina.nome}</span>
+                  <small>{labelBase(disciplina.base_curricular)}</small>
+                </button>
+              ))}
+            </div>
+          ) : <p role="status">Nenhuma disciplina encontrada.</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AtribuicaoForm({
   professores,
   disciplinas,
@@ -3014,10 +4811,9 @@ function AtribuicaoForm({
   const [professorSelecionado, setProfessorSelecionado] = useState("");
   const [disciplinaSelecionada, setDisciplinaSelecionada] = useState("");
   const [turmaSelecionada, setTurmaSelecionada] = useState("");
-  const [aulasSemana, setAulasSemana] = useState("2");
+  const [aulasSemana, setAulasSemana] = useState("");
   const [periodoLetivoSelecionado, setPeriodoLetivoSelecionado] = useState(periodoLetivoPadrao(periodosLetivos));
   const [turmasSelecionadas, setTurmasSelecionadas] = useState<number[]>([]);
-  const [aulasPorTurma, setAulasPorTurma] = useState<Record<number, string>>({});
   const semestreSelecionado = semestreDoPeriodo(periodoLetivoSelecionado);
 
   const turmasOrdenadas = [...turmas].sort((a, b) => {
@@ -3025,48 +4821,81 @@ function AtribuicaoForm({
     return a.curso_sigla.localeCompare(b.curso_sigla);
   });
 
+  function ofertasDaTurma(turmaId: number | string) {
+    const turma = turmas.find((item) => item.id === Number(turmaId));
+    if (!turma) return [];
+    const ofertas = matrizCurricular.filter(
+      (item) =>
+        (item.curso_id === turma.curso_id || item.curso_id === null) &&
+        item.ano === turma.ano &&
+        item.semestre === Number(semestreSelecionado) &&
+        item.periodo_letivo === periodoLetivoSelecionado
+    );
+    const porDisciplina = new Map<number, MatrizCurricularItem>();
+    ofertas.forEach((oferta) => {
+      const atual = porDisciplina.get(oferta.disciplina_id);
+      if (!atual || oferta.curso_id === turma.curso_id) porDisciplina.set(oferta.disciplina_id, oferta);
+    });
+    return Array.from(porDisciplina.values());
+  }
+
+  function ofertaDaTurma(turmaId: number | string, disciplinaId = disciplinaSelecionada) {
+    return ofertasDaTurma(turmaId).find((oferta) => oferta.disciplina_id === Number(disciplinaId)) ?? null;
+  }
+
   function toggleTurma(turmaId: number) {
     setTurmasSelecionadas((atuais) =>
       atuais.includes(turmaId) ? atuais.filter((id) => id !== turmaId) : [...atuais, turmaId]
     );
   }
 
+  const turmasComOferta = turmasOrdenadas.filter((turma) => ofertasDaTurma(turma.id).length > 0);
+  const ofertasDisponiveis = cadastroEmLote
+    ? turmasSelecionadas.length === 0
+      ? []
+      : ofertasDaTurma(turmasSelecionadas[0]).filter((oferta) =>
+          turmasSelecionadas.every((turmaId) => ofertaDaTurma(turmaId, String(oferta.disciplina_id)) !== null)
+        )
+    : turmaSelecionada
+      ? ofertasDaTurma(turmaSelecionada)
+      : [];
+  const disciplinasDisponiveis = ofertasDisponiveis
+    .map((oferta) => disciplinas.find((disciplina) => disciplina.id === oferta.disciplina_id))
+    .filter((disciplina): disciplina is Disciplina => Boolean(disciplina))
+    .sort((a, b) => a.nome.localeCompare(b.nome));
+  const disciplinaAtual = disciplinasDisponiveis.find((disciplina) => disciplina.id === Number(disciplinaSelecionada));
+  const cargaMatrizSelecionada = turmaSelecionada ? ofertaDaTurma(turmaSelecionada) : null;
+
   function aulasDaTurma(turmaId: number) {
-    return aulasPorTurma[turmaId] ?? String(cargaDaMatriz(turmaId)?.aulas_semanais ?? aulasSemana);
+    return String(ofertaDaTurma(turmaId)?.aulas_semanais ?? "");
   }
-
-  function cargaDaMatriz(turmaId: number | string) {
-    const turma = turmas.find((item) => item.id === Number(turmaId));
-    if (!turma || !disciplinaSelecionada) return null;
-    return matrizCurricular.find(
-      (item) =>
-        item.curso_id === turma.curso_id &&
-        item.ano === turma.ano &&
-        item.semestre === Number(semestreSelecionado) &&
-        item.disciplina_id === Number(disciplinaSelecionada)
-    );
-  }
-
-  const cargaMatrizSelecionada = turmaSelecionada ? cargaDaMatriz(turmaSelecionada) : null;
 
   useEffect(() => {
-    if (cadastroEmLote || !turmaSelecionada) return;
-    const carga = cargaDaMatriz(turmaSelecionada);
-    if (carga) {
-      setAulasSemana(String(carga.aulas_semanais));
-    }
-  }, [cadastroEmLote, disciplinaSelecionada, semestreSelecionado, turmaSelecionada, matrizCurricular]);
+    const disciplinaAindaDisponivel = disciplinasDisponiveis.some(
+      (disciplina) => disciplina.id === Number(disciplinaSelecionada)
+    );
+    if (!disciplinaAindaDisponivel) setDisciplinaSelecionada("");
+  }, [cadastroEmLote, periodoLetivoSelecionado, turmaSelecionada, turmasSelecionadas, matrizCurricular]);
+
+  useEffect(() => {
+    const oferta = cadastroEmLote
+      ? turmasSelecionadas.length > 0 ? ofertaDaTurma(turmasSelecionadas[0]) : null
+      : turmaSelecionada ? ofertaDaTurma(turmaSelecionada) : null;
+    setAulasSemana(oferta ? String(oferta.aulas_semanais) : "");
+  }, [cadastroEmLote, disciplinaSelecionada, periodoLetivoSelecionado, turmaSelecionada, turmasSelecionadas, matrizCurricular]);
 
   return (
     <FormPanel title="Carga horaria" icon={<CalendarDays size={18} />}>
       <form
+        className="carga-form"
         onSubmit={async (event) => {
           event.preventDefault();
+          if (!disciplinaAtual) return;
           const form = event.currentTarget;
           const data = new FormData(form);
           const payloadBase = {
             professor_id: Number(professorSelecionado),
-            disciplina_id: Number(disciplinaSelecionada),
+            disciplina_id: disciplinaAtual.id,
             aulas_semanais: Number(aulasSemana),
             periodo_letivo: periodoLetivoSelecionado,
             semestre: Number(semestreSelecionado),
@@ -3088,7 +4917,7 @@ function AtribuicaoForm({
               })),
             });
             setTurmasSelecionadas([]);
-            setAulasPorTurma({});
+            setDisciplinaSelecionada("");
             return;
           }
 
@@ -3098,128 +4927,169 @@ function AtribuicaoForm({
           });
         }}
       >
-        <select
-          name="professor_id"
-          onChange={(event) => setProfessorSelecionado(event.target.value)}
-          required
-          value={professorSelecionado}
-        >
-          <option value="" disabled>Professor</option>
-          {professores.map((professor) => (
-            <option key={professor.id} value={professor.id}>{labelProfessor(professor)}</option>
-          ))}
-        </select>
-        <select
-          name="disciplina_id"
-          onChange={(event) => setDisciplinaSelecionada(event.target.value)}
-          required
-          value={disciplinaSelecionada}
-        >
-          <option value="" disabled>Disciplina</option>
-          {disciplinas.map((disciplina) => (
-            <option key={disciplina.id} value={disciplina.id}>{disciplina.nome}</option>
-          ))}
-        </select>
-        <label className="checkbox-line">
-          <input
-            checked={cadastroEmLote}
-            onChange={(event) => {
-              setCadastroEmLote(event.target.checked);
-              setTurmaSelecionada("");
-              setTurmasSelecionadas([]);
-            }}
-            type="checkbox"
-          />
-          Cadastrar em varias turmas
-        </label>
-        {cadastroEmLote ? (
-          <div className="multi-select-box">
-            <div className="multi-select-actions">
-              <span>{turmasSelecionadas.length} turmas marcadas</span>
-              <button type="button" onClick={() => setTurmasSelecionadas(turmasOrdenadas.map((turma) => turma.id))}>
-                Todas
-              </button>
-              <button type="button" onClick={() => setTurmasSelecionadas([])}>
-                Limpar
-              </button>
-            </div>
-            <div className="turma-check-grid">
-              {turmasOrdenadas.map((turma) => (
-                <div className="turma-check" key={turma.id}>
-                  <label className="turma-check-name">
-                    <input
-                      checked={turmasSelecionadas.includes(turma.id)}
-                      onChange={() => toggleTurma(turma.id)}
-                      type="checkbox"
-                    />
-                    <span>{turma.ano}{turma.curso_sigla} - {turma.nome}</span>
-                  </label>
-                  <input
-                    aria-label={`Aulas semanais de ${turma.ano}${turma.curso_sigla} - ${turma.nome}`}
-                    disabled={!turmasSelecionadas.includes(turma.id)}
-                    min="1"
-                    onChange={(event) =>
-                      setAulasPorTurma((atuais) => ({ ...atuais, [turma.id]: event.target.value }))
-                    }
-                    required={turmasSelecionadas.includes(turma.id)}
-                    type="number"
-                    value={aulasDaTurma(turma.id)}
-                  />
-                </div>
-              ))}
-            </div>
+        <section className="carga-section carga-contexto">
+          <div className="carga-section-heading">
+            <span>1</span>
+            <strong>Periodo e turmas</strong>
           </div>
-        ) : (
-          <select
-            name="turma_id"
-            onChange={(event) => setTurmaSelecionada(event.target.value)}
-            required
-            value={turmaSelecionada}
-          >
-            <option value="" disabled>Turma</option>
-            {turmasOrdenadas.map((turma) => (
-              <option key={turma.id} value={turma.id}>{turma.ano}{turma.curso_sigla} - {turma.nome}</option>
-            ))}
-          </select>
-        )}
-        <div className="inline-fields">
-          <input
-            name="aulas_semanais"
-            min="1"
-            onChange={(event) => setAulasSemana(event.target.value)}
-            placeholder="Aulas semanais"
-            required
-            type="number"
-            value={aulasSemana}
-          />
-          <select
-            name="periodo_letivo"
-            onChange={(event) => setPeriodoLetivoSelecionado(event.target.value)}
-            value={periodoLetivoSelecionado}
-          >
-            {periodosLetivos.map((periodo) => (
-              <option key={periodo} value={periodo}>Periodo {periodo}</option>
-            ))}
-          </select>
-        </div>
-        {cargaMatrizSelecionada && (
-          <p className="helper-line">
-            Carga sugerida pela matriz: {cargaMatrizSelecionada.aulas_semanais} aulas - {cargaMatrizSelecionada.versao}
-          </p>
-        )}
-        <label className="checkbox-line">
-          <input name="prefere_aula_dupla" type="checkbox" />
-          Preferir aula dupla
-        </label>
-        <input name="observacoes" placeholder="Observacoes" />
-        <button className="primary" type="submit"><Plus size={16} /> Salvar carga</button>
+          <div className="carga-context-grid">
+            <label className="carga-field">
+              <span>Periodo letivo</span>
+              <select
+                name="periodo_letivo"
+                onChange={(event) => {
+                  setPeriodoLetivoSelecionado(event.target.value);
+                  setTurmaSelecionada("");
+                  setTurmasSelecionadas([]);
+                  setDisciplinaSelecionada("");
+                }}
+                value={periodoLetivoSelecionado}
+              >
+                {periodosLetivos.map((periodo) => (
+                  <option key={periodo} value={periodo}>Periodo {periodo}</option>
+                ))}
+              </select>
+            </label>
+            <label className="carga-toggle">
+              <input
+                checked={cadastroEmLote}
+                onChange={(event) => {
+                  setCadastroEmLote(event.target.checked);
+                  setTurmaSelecionada("");
+                  setTurmasSelecionadas([]);
+                  setDisciplinaSelecionada("");
+                }}
+                type="checkbox"
+              />
+              <span>
+                <strong>Varias turmas</strong>
+                <small>Aplicar a mesma disciplina e professor em mais de uma turma</small>
+              </span>
+            </label>
+          </div>
+          {cadastroEmLote ? (
+            <div className="multi-select-box carga-turmas-lote">
+              <div className="multi-select-actions">
+                <span>{turmasSelecionadas.length} turmas marcadas</span>
+                <button type="button" onClick={() => setTurmasSelecionadas(turmasComOferta.map((turma) => turma.id))}>Todas</button>
+                <button type="button" onClick={() => setTurmasSelecionadas([])}>Limpar</button>
+              </div>
+              <div className="turma-check-grid">
+                {turmasComOferta.length === 0 ? (
+                  <Empty text="Nenhuma turma possui oferta curricular nesse periodo." />
+                ) : turmasComOferta.map((turma) => (
+                  <div className="turma-check" key={turma.id}>
+                    <label className="turma-check-name">
+                      <input
+                        checked={turmasSelecionadas.includes(turma.id)}
+                        onChange={() => toggleTurma(turma.id)}
+                        type="checkbox"
+                      />
+                      <span>{turma.ano}{turma.curso_sigla} - {turma.nome}</span>
+                    </label>
+                    <input
+                      aria-label={`Aulas semanais de ${turma.ano}${turma.curso_sigla} - ${turma.nome}`}
+                      readOnly
+                      type="number"
+                      value={aulasDaTurma(turma.id)}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <label className="carga-field carga-turma-unica">
+              <span>Turma</span>
+              <select
+                name="turma_id"
+                onChange={(event) => {
+                  setTurmaSelecionada(event.target.value);
+                  setDisciplinaSelecionada("");
+                }}
+                required
+                value={turmaSelecionada}
+              >
+                <option value="" disabled>Selecione a turma</option>
+                {turmasComOferta.map((turma) => (
+                  <option key={turma.id} value={turma.id}>{turma.ano}{turma.curso_sigla} - {turma.nome}</option>
+                ))}
+              </select>
+            </label>
+          )}
+        </section>
+
+        <section className="carga-section">
+          <div className="carga-section-heading">
+            <span>2</span>
+            <strong>Disciplina e professor</strong>
+          </div>
+          <div className="carga-fields-grid">
+            <DisciplinaOfertadaPicker
+              disciplinas={disciplinasDisponiveis}
+              onSelect={setDisciplinaSelecionada}
+              selecionada={disciplinaAtual}
+            />
+            <label className="carga-field">
+              <span>Professor</span>
+              <select
+                name="professor_id"
+                onChange={(event) => setProfessorSelecionado(event.target.value)}
+                required
+                value={professorSelecionado}
+              >
+                <option value="" disabled>Selecione o professor</option>
+                {professores.map((professor) => (
+                  <option key={professor.id} value={professor.id}>{labelProfessor(professor)}</option>
+                ))}
+              </select>
+            </label>
+            <label className="carga-field carga-aulas">
+              <span>Aulas semanais</span>
+              <input
+                name="aulas_semanais"
+                placeholder="Definidas pela oferta"
+                readOnly
+                required
+                type="number"
+                value={aulasSemana}
+              />
+            </label>
+            {cargaMatrizSelecionada && (
+              <p className="helper-line carga-oferta-info">
+                Oferta curricular: {cargaMatrizSelecionada.aulas_semanais} aulas - {cargaMatrizSelecionada.versao}
+              </p>
+            )}
+          </div>
+        </section>
+
+        <section className="carga-section">
+          <div className="carga-section-heading">
+            <span>3</span>
+            <strong>Preferencias</strong>
+          </div>
+          <div className="carga-preferencias-grid">
+            <label className="carga-toggle carga-dupla">
+              <input name="prefere_aula_dupla" type="checkbox" />
+              <span>
+                <strong>Preferir aula dupla</strong>
+                <small>Priorizar duas aulas seguidas na geracao da grade</small>
+              </span>
+            </label>
+            <label className="carga-field">
+              <span>Observacoes</span>
+              <input name="observacoes" placeholder="Informacao opcional" />
+            </label>
+          </div>
+        </section>
+
+        <button className="primary carga-submit" disabled={!disciplinaAtual} type="submit"><Plus size={16} /> Salvar carga</button>
       </form>
     </FormPanel>
   );
 }
 
 type SubmitHandler = (path: string, form: HTMLFormElement, payload: Record<string, unknown>) => Promise<void>;
-type UpdateHandler = (path: string, payload: Record<string, unknown>) => void;
+type UpdateHandler = (path: string, payload: Record<string, unknown>) => Promise<void>;
 type DeleteHandler = (path: string) => void;
 
 function RowActions({ onDelete, onEdit }: { onDelete: () => void; onEdit: () => void }) {
@@ -3227,6 +5097,39 @@ function RowActions({ onDelete, onEdit }: { onDelete: () => void; onEdit: () => 
     <div className="row-actions">
       <button className="mini-button" onClick={onEdit} type="button">Editar</button>
       <button className="mini-button danger" onClick={onDelete} type="button">Excluir</button>
+    </div>
+  );
+}
+
+function SidebarMenuGroup({
+  active,
+  children,
+  icon,
+  label,
+  onToggle,
+  open,
+}: {
+  active: boolean;
+  children: ReactNode;
+  icon: ReactNode;
+  label: string;
+  onToggle: () => void;
+  open: boolean;
+}) {
+  return (
+    <div className={active ? "sidebar-menu-group active" : "sidebar-menu-group"}>
+      <button
+        aria-expanded={open}
+        className="sidebar-group-button"
+        onClick={onToggle}
+        title={label}
+        type="button"
+      >
+        {icon}
+        <span>{label}</span>
+        <ChevronDown className={open ? "sidebar-group-chevron open" : "sidebar-group-chevron"} size={16} />
+      </button>
+      {open && <div className="sidebar-submenu">{children}</div>}
     </div>
   );
 }
@@ -3284,6 +5187,7 @@ function EditModal({
   onSave,
   professores,
   periodosLetivos,
+  tiposAtividade,
   turmas,
 }: {
   cursos: Curso[];
@@ -3293,6 +5197,7 @@ function EditModal({
   onSave: (path: string, payload: Record<string, unknown>) => void;
   professores: Professor[];
   periodosLetivos: string[];
+  tiposAtividade: TipoAtividade[];
   turmas: Turma[];
 }) {
   const title = {
@@ -3474,8 +5379,10 @@ function EditModal({
               ))}
             </select>
             <select defaultValue={editing.item.tipo} name="tipo">
-              {tiposAtividade.map((tipo) => (
-                <option key={tipo.value} value={tipo.value}>{tipo.label}</option>
+              {tiposAtividade
+                .filter((tipo) => tipo.ativo || tipo.codigo === editing.item.tipo)
+                .map((tipo) => (
+                <option key={tipo.id} value={tipo.codigo}>{tipo.nome}{tipo.ativo ? "" : " (inativo)"}</option>
               ))}
             </select>
             <div className="inline-fields">
@@ -3528,8 +5435,10 @@ function labelBase(base: string) {
   return base === "tecnica" ? "Base tecnica" : "Base comum";
 }
 
-function labelTipoAtividade(tipo: string) {
-  return tiposAtividade.find((item) => item.value === tipo)?.label ?? tipo;
+function labelTipoAtividade(tipo: string, tiposAtividade: TipoAtividade[] = []) {
+  return tiposAtividade.find((item) => item.codigo === tipo)?.nome
+    ?? tiposAtividadeLegado.find((item) => item.value === tipo)?.label
+    ?? tipo;
 }
 
 function codigosPeriodosLetivos(periodos: PeriodoLetivo[]) {
@@ -3586,6 +5495,12 @@ function labelTurno(turno?: string | null) {
   return "Turno";
 }
 
+function labelStatusMatriz(status: VersaoMatriz["status"]) {
+  if (status === "ativa") return "Ativa";
+  if (status === "arquivada") return "Arquivada";
+  return "Rascunho";
+}
+
 function formatDateTime(value: string) {
   return new Intl.DateTimeFormat("pt-BR", {
     dateStyle: "short",
@@ -3608,8 +5523,10 @@ function turmaEmEstagio(turma: Turma, semestre: string, periodo: number) {
 
 function viewTitle(view: View) {
   const titles: Record<View, string> = {
-    cadastros: "Cadastros e carga horaria",
-    matriz: "Matriz curricular",
+    cadastros: "Cadastros",
+    cursos: "Cursos",
+    matriz: "Matrizes curriculares",
+    cargas: "Cargas horarias",
     periodos: "Periodos letivos",
     professores: "Visao por professor",
     disciplinas: "Visao por disciplina",
@@ -3625,8 +5542,10 @@ function viewTitle(view: View) {
 
 function viewDescription(view: View) {
   const descriptions: Record<View, string> = {
-    cadastros: "Registre professores, turmas, disciplinas e as aulas semanais de cada atribuicao.",
-    matriz: "Cadastre a ementa por curso, ano, semestre, versao e carga semanal antes de distribuir professores.",
+    cadastros: "Registre professores, turmas e disciplinas usadas na organizacao escolar.",
+    cursos: "Cadastre os cursos usados pelas turmas e pelas versoes de matriz curricular.",
+    matriz: "Organize versoes completas por curso antes de definir as turmas de cada periodo.",
+    cargas: "Vincule professores as disciplinas ofertadas em cada turma e periodo letivo.",
     periodos: "Cadastre e ative os recortes como 2026.1, 2026.2 e proximos semestres.",
     professores: "Acompanhe carga total, turmas atendidas e componentes de cada professor.",
     disciplinas: "Veja onde cada disciplina aparece e quantas aulas semanais ja foram atribuidas.",

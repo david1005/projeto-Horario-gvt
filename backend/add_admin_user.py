@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Script para adicionar usuário admin ao banco de dados"""
 
-import hashlib
 from datetime import datetime
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from app.models.usuario import Usuario
 from app.db.session import Base
 from app.core.config import settings
-
-def hash_senha(senha: str) -> str:
-    return hashlib.sha256(senha.encode()).hexdigest()
+from app.core.passwords import hash_senha
 
 def main():
     # Criar engine e tabelas

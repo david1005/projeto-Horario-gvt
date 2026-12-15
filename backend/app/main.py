@@ -1,16 +1,17 @@
-import hashlib
-
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app.core.config import settings
+from app.core.passwords import hash_senha
 from app.db import base
 from app.db.session import Base, SessionLocal, engine
 from app.models.curso import Curso
 from app.models.periodo_letivo import PeriodoLetivo
 from app.models.professor import Professor
+from app.models.matriz_curricular import MatrizCurricularItem
 from app.models.usuario import Usuario
+from app.models.tipo_atividade import TipoAtividade
 from app.routers import backups, cadastros, catalogo, auth
 
 app = FastAPI(
@@ -27,8 +28,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(catalogo.router, prefix="/api")
-app.include_router(cadastros.router, prefix="/api")
+app.include_router(catalogo.router, prefix="/api", dependencies=[Depends(auth.usuario_atual)])
+app.include_router(cadastros.router, prefix="/api", dependencies=[Depends(auth.usuario_atual)])
 app.include_router(backups.router, prefix="/api")
 app.include_router(auth.router)
 
@@ -59,12 +60,25 @@ def startup() -> None:
                 ]
             )
             db.commit()
+        periodos_ofertas = {
+            codigo
+            for (codigo,) in db.query(MatrizCurricularItem.periodo_letivo).distinct().all()
+            if codigo
+        }
+        periodos_existentes = {
+            codigo
+            for (codigo,) in db.query(PeriodoLetivo.codigo).filter(PeriodoLetivo.codigo.in_(periodos_ofertas)).all()
+        }
+        for codigo in sorted(periodos_ofertas - periodos_existentes):
+            db.add(PeriodoLetivo(codigo=codigo, descricao=f"{codigo} - legado", ativo=False))
+        if periodos_ofertas - periodos_existentes:
+            db.commit()
         if db.query(Usuario).filter(Usuario.email == "admin@gvt.com").first() is None:
             db.add(
                 Usuario(
                     nome="Coordenador",
                     email="admin@gvt.com",
-                    senha=hashlib.sha256("admin1234".encode()).hexdigest(),
+                    senha=hash_senha("admin1234"),
                     perfil="admin",
                 )
             )
@@ -83,6 +97,30 @@ def startup() -> None:
                 )
             )
             db.commit()
+        tipos_atividade_padrao = [
+            ("planejamento_individual", "Planejamento individual"),
+            ("planejamento_coletivo", "Planejamento coletivo"),
+            ("pca_elaboracao_correcao", "PCA - elaboracao/correcao"),
+            ("folga", "Folga"),
+            ("ppdt_alunos", "PPDT - alunos"),
+            ("ppdt_pais", "PPDT - pais"),
+            ("ppdt_dossie", "PPDT - dossie"),
+            ("ppc", "PPC"),
+            ("ppc_enem", "PPC ENEM"),
+            ("reducao_jornada", "Reducao de jornada"),
+            ("estagio", "Estagio"),
+        ]
+        codigos_existentes = {
+            codigo for (codigo,) in db.query(TipoAtividade.codigo).all()
+        }
+        novos_tipos = [
+            TipoAtividade(codigo=codigo, nome=nome)
+            for codigo, nome in tipos_atividade_padrao
+            if codigo not in codigos_existentes
+        ]
+        if novos_tipos:
+            db.add_all(novos_tipos)
+            db.commit()
     finally:
         db.close()
 
@@ -99,6 +137,12 @@ def _ensure_database_columns() -> None:
         _add_column_if_missing(conn, "atribuicoes", "periodo_letivo", "VARCHAR(10) NOT NULL DEFAULT '2026.1'")
         _add_column_if_missing(conn, "atividades_fora_sala", "periodo_letivo", "VARCHAR(10) NOT NULL DEFAULT '2026.1'")
         _add_column_if_missing(conn, "horarios_salvos", "periodo_letivo", "VARCHAR(10) NOT NULL DEFAULT '2026.1'")
+        _add_column_if_missing(conn, "matriz_curricular", "periodo_letivo", "VARCHAR(10) NOT NULL DEFAULT '2026.1'")
+        _add_column_if_missing(conn, "cursos", "ativo", "BOOLEAN NOT NULL DEFAULT TRUE")
+        _add_column_if_missing(conn, "cursos", "observacoes", "VARCHAR(255)")
+        if engine.url.drivername != "sqlite":
+            conn.execute(text("ALTER TABLE cursos ALTER COLUMN sigla TYPE VARCHAR(10)"))
+        _ensure_oferta_curricular_structure(conn)
         conn.execute(text("UPDATE usuario SET perfil = 'admin' WHERE email = 'admin@gvt.com'"))
 
 
@@ -119,6 +163,33 @@ def _add_column_if_missing(conn, table_name: str, column_name: str, definition: 
 
     if column_name not in columns:
         conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"))
+
+
+def _ensure_oferta_curricular_structure(conn) -> None:
+    if engine.url.drivername == "sqlite":
+        return
+
+    conn.execute(text("ALTER TABLE matriz_curricular ALTER COLUMN curso_id DROP NOT NULL"))
+    conn.execute(
+        text(
+            "ALTER TABLE matriz_curricular "
+            "DROP CONSTRAINT IF EXISTS uq_matriz_curso_ano_semestre_disciplina_versao"
+        )
+    )
+    constraint_exists = conn.execute(
+        text(
+            "SELECT 1 FROM pg_constraint "
+            "WHERE conname = 'uq_oferta_curso_ano_semestre_disciplina_periodo'"
+        )
+    ).scalar()
+    if not constraint_exists:
+        conn.execute(
+            text(
+                "ALTER TABLE matriz_curricular ADD CONSTRAINT "
+                "uq_oferta_curso_ano_semestre_disciplina_periodo "
+                "UNIQUE (curso_id, ano, semestre, disciplina_id, periodo_letivo)"
+            )
+        )
 
 
 def _periodo_letivo_atual() -> str:

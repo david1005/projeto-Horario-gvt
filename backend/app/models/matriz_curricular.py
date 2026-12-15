@@ -12,17 +12,18 @@ class MatrizCurricularItem(Base):
             "ano",
             "semestre",
             "disciplina_id",
-            "versao",
-            name="uq_matriz_curso_ano_semestre_disciplina_versao",
+            "periodo_letivo",
+            name="uq_oferta_curso_ano_semestre_disciplina_periodo",
         ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    curso_id: Mapped[int] = mapped_column(ForeignKey("cursos.id"), nullable=False)
+    curso_id: Mapped[int | None] = mapped_column(ForeignKey("cursos.id"), nullable=True)
     disciplina_id: Mapped[int] = mapped_column(ForeignKey("disciplinas.id"), nullable=False)
     ano: Mapped[int] = mapped_column(Integer, nullable=False)
     semestre: Mapped[int] = mapped_column(Integer, nullable=False)
     aulas_semanais: Mapped[int] = mapped_column(Integer, nullable=False)
+    periodo_letivo: Mapped[str] = mapped_column(String(10), nullable=False, default="2026.1")
     versao: Mapped[str] = mapped_column(String(80), nullable=False, default="Nova")
     observacoes: Mapped[str | None] = mapped_column(String(255), nullable=True)
 

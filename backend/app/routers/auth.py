@@ -1,6 +1,5 @@
 from datetime import datetime, timedelta
 from typing import Optional
-import hashlib
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 import jwt
@@ -9,6 +8,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.passwords import hash_senha, verificar_senha
 from app.db.session import get_db
 from app.models.usuario import Usuario
 
@@ -51,10 +51,6 @@ class UsuarioRead(BaseModel):
     criado_em: datetime
 
 
-def hash_senha(senha: str) -> str:
-    return hashlib.sha256(senha.encode()).hexdigest()
-
-
 def criar_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
     to_encode = data.copy()
     expire = datetime.utcnow() + (expires_delta or timedelta(days=7))
@@ -76,6 +72,8 @@ def usuario_atual(authorization: str | None = Header(default=None), db: Session 
     usuario = db.get(Usuario, payload.get("id"))
     if usuario is None or not usuario.ativo:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Usuario invalido")
+    db.expunge(usuario)
+    db.rollback()
     return usuario
 
 
@@ -92,12 +90,22 @@ def _normalizar_perfil(perfil: str) -> str:
 
 
 @router.post("/login", response_model=LoginResponse)
-async def login(request: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
+def login(request: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
     usuario = db.query(Usuario).filter(func.lower(Usuario.email) == func.lower(request.email)).first()
-    if usuario is None or usuario.senha != hash_senha(request.senha):
+    valida, precisa_atualizar = verificar_senha(request.senha, usuario.senha) if usuario else (False, False)
+    if usuario is None or not valida:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Email ou senha invalidos")
     if not usuario.ativo:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Usuario inativo")
+
+    if precisa_atualizar:
+        alterados = db.query(Usuario).filter(
+            Usuario.id == usuario.id, Usuario.senha == usuario.senha, Usuario.ativo.is_(True)
+        ).update({Usuario.senha: hash_senha(request.senha)}, synchronize_session=False)
+        if not alterados:
+            db.rollback()
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Entre novamente")
+        db.commit()
 
     token = criar_token({"sub": usuario.email, "id": usuario.id, "perfil": usuario.perfil})
     return LoginResponse(access_token=token, usuario_nome=usuario.nome, usuario_perfil=usuario.perfil)
@@ -114,7 +122,7 @@ async def listar_usuarios(db: Session = Depends(get_db), _: Usuario = Depends(ex
 
 
 @router.post("/usuarios", response_model=UsuarioRead, status_code=status.HTTP_201_CREATED)
-async def criar_usuario(request: UsuarioCreate, db: Session = Depends(get_db), _: Usuario = Depends(exigir_admin)) -> Usuario:
+def criar_usuario(request: UsuarioCreate, db: Session = Depends(get_db), _: Usuario = Depends(exigir_admin)) -> Usuario:
     usuario_existente = db.query(Usuario).filter(func.lower(Usuario.email) == func.lower(request.email)).first()
     if usuario_existente:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email ja cadastrado")
@@ -134,7 +142,7 @@ async def criar_usuario(request: UsuarioCreate, db: Session = Depends(get_db), _
 
 
 @router.put("/usuarios/{usuario_id}", response_model=UsuarioRead)
-async def atualizar_usuario(
+def atualizar_usuario(
     usuario_id: int,
     request: UsuarioUpdate,
     db: Session = Depends(get_db),
@@ -168,7 +176,7 @@ async def atualizar_usuario(
 
 
 @router.post("/register", response_model=LoginResponse)
-async def register(request: UsuarioCreate, db: Session = Depends(get_db)) -> LoginResponse:
+def register(request: UsuarioCreate, db: Session = Depends(get_db)) -> LoginResponse:
     if db.query(Usuario).count() > 0:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

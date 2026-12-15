@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "seu-secret-key-aqui-mude-em-producao"
     frontend_url: str = "http://127.0.0.1:5173"
     extra_cors_origins: str = ""
+    backup_dir: str = ""
 
     @property
     def cors_origins(self) -> list[str]:

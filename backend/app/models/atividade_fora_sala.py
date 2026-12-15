@@ -17,3 +17,8 @@ class AtividadeForaSala(Base):
     observacoes: Mapped[str | None] = mapped_column(String(500))
 
     professor = relationship("Professor", back_populates="atividades_fora_sala")
+    alocacoes = relationship(
+        "AlocacaoAtividadeProfessor",
+        back_populates="atividade",
+        cascade="all, delete-orphan",
+    )
