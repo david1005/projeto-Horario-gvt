@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -24,6 +24,8 @@ import {
   LogOut,
   ClipboardList,
 } from "lucide-react";
+import { gerarHorario } from "./gerarHorario";
+import { diagnosticarHorario } from "./diagnosticoHorario";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
 const API_URL = `${API_BASE_URL}/api/cadastros`;
@@ -180,6 +182,8 @@ type AlocacaoAtividade = {
   dia_semana: string;
   periodo: number;
 };
+
+type OcupacaoAtividade = Pick<AlocacaoAtividade, "professor_id" | "dia_semana" | "periodo" | "tipo_nome">;
 
 type GradeIndividualProfessor = {
   professor_id: number;
@@ -678,6 +682,7 @@ function App() {
         {view === "atividades" && (
           <AtividadesView
             atividades={atividades}
+            horarios={horarios}
             periodosLetivos={periodosDisponiveis}
             professores={professores}
             onDelete={deleteJson}
@@ -689,7 +694,7 @@ function App() {
         )}
 
         {view === "grade" && (
-          <GradeView turmas={turmas} atribuicoes={atribuicoes} horarios={horarios} onHorariosChanged={loadData} periodosLetivos={periodosDisponiveis} />
+          <GradeView atividades={atividades} turmas={turmas} atribuicoes={atribuicoes} horarios={horarios} onHorariosChanged={loadData} periodosLetivos={periodosDisponiveis} />
         )}
 
         {view === "por_turma" && (
@@ -2931,6 +2936,7 @@ function MatrizCurricularView({
 
 function AtividadesView({
   atividades,
+  horarios,
   periodosLetivos,
   professores,
   onDelete,
@@ -2940,6 +2946,7 @@ function AtividadesView({
   tiposAtividade,
 }: {
   atividades: AtividadeForaSala[];
+  horarios: HorarioSalvo[];
   periodosLetivos: string[];
   professores: Professor[];
   onDelete: DeleteHandler;
@@ -2953,10 +2960,17 @@ function AtividadesView({
   const [tiposAbertos, setTiposAbertos] = useState(false);
   const [professorGradeId, setProfessorGradeId] = useState("");
   const [periodoGrade, setPeriodoGrade] = useState(periodoLetivoPadrao(periodosLetivos));
+  const [referenciaGradeId, setReferenciaGradeId] = useState("");
   const [atividadeGradeId, setAtividadeGradeId] = useState("");
-  const [gradeIndividual, setGradeIndividual] = useState<GradeIndividualProfessor | null>(null);
+  const [gradeCarregada, setGradeCarregada] = useState<{ chave: string; dados: GradeIndividualProfessor } | null>(null);
   const [gradeIndividualLoading, setGradeIndividualLoading] = useState(false);
   const [mensagemGradeIndividual, setMensagemGradeIndividual] = useState("Selecione um professor para montar o horario individual.");
+  const horariosDoPeriodoGrade = horarios.filter((horario) => periodoDaEntidade(horario) === periodoGrade);
+  const referenciaAtiva = horariosDoPeriodoGrade.find((horario) => String(horario.id) === referenciaGradeId);
+  const idReferencia = referenciaAtiva?.id;
+  const chaveGrade = `${professorGradeId}/${periodoGrade}/${idReferencia ?? "auto"}`;
+  const gradeIndividual = gradeCarregada?.chave === chaveGrade ? gradeCarregada.dados : null;
+  const horarioCarregado = horariosDoPeriodoGrade.find((horario) => horario.id === gradeIndividual?.horario_id);
   const semestre = semestreDoPeriodo(periodoLetivo);
   const tiposAtivos = tiposAtividade.filter((tipo) => tipo.ativo);
   const totalPorProfessor = atividades.reduce<Record<number, number>>((mapa, atividade) => {
@@ -2987,43 +3001,55 @@ function AtividadesView({
   useEffect(() => {
     if (!periodosLetivos.includes(periodoGrade)) {
       setPeriodoGrade(periodoLetivoPadrao(periodosLetivos));
+      setReferenciaGradeId("");
     }
   }, [periodoGrade, periodosLetivos]);
 
-  useEffect(() => {
-    if (!professorGradeId || !periodoGrade) {
-      setGradeIndividual(null);
-      return;
-    }
-    carregarGradeIndividual();
-  }, [professorGradeId, periodoGrade]);
-
-  async function carregarGradeIndividual() {
-    if (!professorGradeId || !periodoGrade) return;
+  const carregarGradeIndividual = useCallback(async (signal?: AbortSignal) => {
+    if (!professorGradeId || !periodoGrade) return false;
+    const query = new URLSearchParams({ periodo_letivo: periodoGrade });
+    if (idReferencia !== undefined) query.set("horario_id", String(idReferencia));
     setGradeIndividualLoading(true);
     try {
       const response = await fetchComTokenLocal(
-        `${API_URL}/professores/${professorGradeId}/grade-individual?periodo_letivo=${encodeURIComponent(periodoGrade)}`
+        `${API_URL}/professores/${professorGradeId}/grade-individual?${query}`,
+        { signal }
       );
       const data = await response.json().catch(() => null);
+      if (signal?.aborted) return false;
       if (!response.ok) {
         throw new Error(data?.detail ?? "Nao foi possivel carregar a grade individual.");
       }
-      setGradeIndividual(data);
+      setGradeCarregada({ chave: chaveGrade, dados: data });
       setMensagemGradeIndividual(
         data.horario_nome
-          ? `Aulas carregadas de ${data.horario_nome}. Selecione uma atividade e clique em um horario livre.`
+          ? "Aulas e atividades do período carregadas."
           : "Nenhum horario geral salvo neste periodo. As atividades podem ser distribuidas, mas conflitos futuros serao sinalizados."
       );
+      return true;
     } catch (error) {
-      setGradeIndividual(null);
+      if (signal?.aborted) return false;
+      setGradeCarregada(null);
       setMensagemGradeIndividual(error instanceof Error ? error.message : "Erro ao carregar a grade individual.");
+      return false;
     } finally {
-      setGradeIndividualLoading(false);
+      if (!signal?.aborted) setGradeIndividualLoading(false);
     }
-  }
+  }, [chaveGrade, idReferencia, periodoGrade, professorGradeId]);
+
+  useEffect(() => {
+    if (!professorGradeId || !periodoGrade) {
+      setGradeCarregada(null);
+      setGradeIndividualLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    void carregarGradeIndividual(controller.signal);
+    return () => controller.abort();
+  }, [carregarGradeIndividual, horarios, periodoGrade, professorGradeId]);
 
   async function alocarAtividade(dia: string, aula: number) {
+    if (!gradeIndividual || gradeIndividualLoading) return;
     if (!atividadeGradeId) {
       setMensagemGradeIndividual("Selecione uma atividade antes de clicar na grade.");
       return;
@@ -3040,14 +3066,14 @@ function AtividadesView({
         body: JSON.stringify({
           dia_semana: dia,
           periodo: aula,
-          horario_id: gradeIndividual?.horario_id ?? null,
+          horario_id: gradeIndividual.horario_id,
         }),
       });
       const data = await response.json().catch(() => null);
       if (!response.ok) {
         throw new Error(data?.detail ?? "Nao foi possivel distribuir a atividade.");
       }
-      await carregarGradeIndividual();
+      if (!await carregarGradeIndividual()) return;
       if (atividadeSelecionada && aulasJaDistribuidas + 1 >= atividadeSelecionada.aulas_semanais) {
         setAtividadeGradeId("");
       }
@@ -3070,7 +3096,7 @@ function AtividadesView({
         const data = await response.json().catch(() => null);
         throw new Error(data?.detail ?? "Nao foi possivel remover a atividade da grade.");
       }
-      await carregarGradeIndividual();
+      if (!await carregarGradeIndividual()) return;
       setMensagemGradeIndividual("Atividade removida da grade individual.");
     } catch (error) {
       setMensagemGradeIndividual(error instanceof Error ? error.message : "Erro ao remover atividade.");
@@ -3279,6 +3305,7 @@ function AtividadesView({
           <label className="carga-field">
             <span>Professor</span>
             <select
+              disabled={gradeIndividualLoading}
               onChange={(event) => {
                 setProfessorGradeId(event.target.value);
                 setAtividadeGradeId("");
@@ -3294,14 +3321,31 @@ function AtividadesView({
           <label className="carga-field">
             <span>Periodo letivo</span>
             <select
+              disabled={gradeIndividualLoading}
               onChange={(event) => {
                 setPeriodoGrade(event.target.value);
                 setAtividadeGradeId("");
+                setReferenciaGradeId("");
               }}
               value={periodoGrade}
             >
               {periodosLetivos.map((periodo) => (
                 <option key={periodo} value={periodo}>{periodo}</option>
+              ))}
+            </select>
+          </label>
+          <label className="carga-field">
+            <span>Horário de referência</span>
+            <select
+              disabled={gradeIndividualLoading || horariosDoPeriodoGrade.length === 0}
+              onChange={(event) => setReferenciaGradeId(event.target.value)}
+              value={referenciaAtiva ? String(referenciaAtiva.id) : ""}
+            >
+              <option value="">{horariosDoPeriodoGrade.length ? "Automático" : "Nenhum horário salvo"}</option>
+              {horariosDoPeriodoGrade.map((horario) => (
+                <option key={horario.id} value={horario.id}>
+                  {horario.nome} ({rotuloStatusReferencia(horario.status)})
+                </option>
               ))}
             </select>
           </label>
@@ -3327,7 +3371,7 @@ function AtividadesView({
           <button
             className="secondary icon-button"
             disabled={gradeIndividualLoading || !professorGradeId}
-            onClick={carregarGradeIndividual}
+            onClick={() => void carregarGradeIndividual()}
             title="Atualizar grade individual"
             type="button"
           >
@@ -3335,9 +3379,11 @@ function AtividadesView({
           </button>
         </div>
 
-        <div className="individual-schedule-message">
-          <span>{mensagemGradeIndividual}</span>
-          {gradeIndividual?.horario_nome && <strong>Fonte: {gradeIndividual.horario_nome}</strong>}
+        <div className="individual-schedule-message" role="status">
+          <span>{gradeIndividualLoading ? "Carregando horário individual..." : mensagemGradeIndividual}</span>
+          {gradeIndividual?.horario_nome && (
+            <strong>Referência: {gradeIndividual.horario_nome}{horarioCarregado && ` (${rotuloStatusReferencia(horarioCarregado.status)})`}</strong>
+          )}
         </div>
 
         {gradeIndividual?.conflitos.length ? (
@@ -3358,7 +3404,7 @@ function AtividadesView({
                     const chave = `${dia}-${aula}`;
                     const aulaRegular = aulasPorSlot.get(chave);
                     const atividade = atividadesPorSlot.get(chave);
-                    if (aulaRegular) {
+                    if (aulaRegular && !atividade) {
                       return (
                         <button className="individual-slot class-filled" disabled key={chave} type="button">
                           <strong>{aulaRegular.disciplina_nome}</strong>
@@ -3370,7 +3416,7 @@ function AtividadesView({
                     if (atividade) {
                       return (
                         <button
-                          className="individual-slot activity-filled"
+                          className={aulaRegular ? "individual-slot activity-filled individual-slot-conflict" : "individual-slot activity-filled"}
                           disabled={gradeIndividualLoading}
                           key={chave}
                           onClick={() => removerAtividade(atividade)}
@@ -3378,7 +3424,7 @@ function AtividadesView({
                           type="button"
                         >
                           <strong>{atividade.tipo_nome}</strong>
-                          <span>Atividade fora de sala</span>
+                          <span>{aulaRegular ? `Conflito: ${aulaRegular.disciplina_nome} · ${aulaRegular.turma_nome}` : "Atividade fora de sala"}</span>
                           <small>Remover</small>
                         </button>
                       );
@@ -3386,7 +3432,7 @@ function AtividadesView({
                     return (
                       <button
                         className="individual-slot free"
-                        disabled={gradeIndividualLoading || !atividadeGradeId}
+                        disabled={!gradeIndividual || gradeIndividualLoading || !atividadeGradeId}
                         key={chave}
                         onClick={() => alocarAtividade(dia, aula)}
                         title={atividadeGradeId ? "Adicionar atividade neste horario" : "Selecione uma atividade"}
@@ -3442,6 +3488,13 @@ function AtividadesView({
       </section>
     </>
   );
+}
+
+function rotuloStatusReferencia(status: string) {
+  if (status === "oficial") return "Oficial";
+  if (status === "revisao") return "Em revisão";
+  if (status === "rascunho") return "Rascunho";
+  return status;
 }
 
 function TurmaGradeView({
@@ -3629,12 +3682,14 @@ function TurmaGradeView({
 }
 
 function GradeView({
+  atividades,
   turmas,
   atribuicoes,
   horarios,
   onHorariosChanged,
   periodosLetivos,
 }: {
+  atividades: AtividadeForaSala[];
   turmas: Turma[];
   atribuicoes: Atribuicao[];
   horarios: HorarioSalvo[];
@@ -3653,6 +3708,33 @@ function GradeView({
   const [observacoesHorario, setObservacoesHorario] = useState("");
   const [turmaPdfId, setTurmaPdfId] = useState("");
   const [professorPdfId, setProfessorPdfId] = useState("");
+  const [periodoGerado, setPeriodoGerado] = useState("");
+  const [ocupacoes, setOcupacoes] = useState<{
+    periodo: string;
+    fonte: AtividadeForaSala[];
+    itens: OcupacaoAtividade[] | null;
+  } | null>(null);
+  const ocupacoesDoPeriodo = ocupacoes?.periodo === periodoLetivo && ocupacoes.fonte === atividades ? ocupacoes : null;
+  const ocupacoesVerificadas = ocupacoesDoPeriodo?.itens != null;
+  const ocupacoesPorHorario = new Map(
+    (ocupacoesDoPeriodo?.itens ?? []).map((item) => [chaveOcupacao(item.professor_id, item.dia_semana, item.periodo), item.tipo_nome])
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchComTokenLocal(`${API_URL}/ocupacoes-atividades?periodo_letivo=${encodeURIComponent(periodoLetivo)}`, {
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Falha ao consultar os horarios de atividade.");
+        const itens: OcupacaoAtividade[] = await response.json();
+        if (!controller.signal.aborted) setOcupacoes({ periodo: periodoLetivo, fonte: atividades, itens });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setOcupacoes({ periodo: periodoLetivo, fonte: atividades, itens: null });
+      });
+    return () => controller.abort();
+  }, [atividades, periodoLetivo]);
   const semestre = semestreDoPeriodo(periodoLetivo);
   const horariosDoPeriodo = horarios.filter((horario) => periodoDaEntidade(horario) === periodoLetivo);
   const diaAtual = DIAS_SEMANA[diaIndex];
@@ -3661,6 +3743,26 @@ function GradeView({
     return a.curso_sigla.localeCompare(b.curso_sigla);
   });
   const turmaNomePorId = new Map(turmas.map((turma) => [turma.id, `${turma.ano}${turma.curso_sigla} - ${turma.nome}`]));
+  const turmasPorId = new Map(turmasOrdenadas.map((turma) => [turma.id, turma]));
+  const cargasDoPeriodo = atribuicoes.filter((item) =>
+    periodoDaEntidade(item) === periodoLetivo && turmasPorId.has(item.turma_id)
+  );
+  const gradeDoPeriodo = Object.fromEntries(Object.entries(grade).filter(([, item]) => periodoDaEntidade(item) === periodoLetivo));
+  const diagnostico = ocupacoesVerificadas && (
+    periodoGerado === periodoLetivo || Object.keys(gradeDoPeriodo).length > 0
+  ) ? diagnosticarHorario({
+    grade: gradeDoPeriodo,
+    fixas,
+    cargas: cargasDoPeriodo,
+    dias: DIAS_SEMANA,
+    periodos: PERIODOS,
+    atividadeNoHorario,
+    professorIndefinido,
+    turmaEmEstagio: (turmaId, periodo) => {
+      const turma = turmasPorId.get(turmaId);
+      return !!turma && turmaEmEstagio(turma, semestre, periodo);
+    },
+  }) : null;
   
   // Calcula quantas vezes cada atribuição já foi usada na grade
   const usoAtribuicoes = Object.values(grade).reduce<Record<number, number>>((total, atribuicao) => {
@@ -3676,7 +3778,16 @@ function GradeView({
     : [];
   
   const conflitos = detectarConflitos(grade);
-  const validacoes = validarGrade(grade, atribuicoes, periodoLetivo);
+  const conflitosAtividade = Object.entries(grade).flatMap(([chave, atribuicao]) => {
+    const [, dia, periodo] = chave.split("-");
+    const atividade = atividadeNoHorario(atribuicao, dia, Number(periodo));
+    if (!atividade) return [];
+    const aula = fixas.includes(chave) ? "Aula fixa" : "Aula";
+    return [`${aula} em conflito: ${atribuicao.turma_nome}, ${dia}, ${periodo}ª aula. ${labelProfessorAtribuicao(atribuicao)}: ${atividade}.`];
+  });
+  const validacoes = (diagnostico?.excedentes ?? []).map(({ carga, alocadas }) =>
+    `Carga excedida: ${carga.disciplina_nome} (${carga.turma_nome}) tem ${alocadas}/${carga.aulas_semanais} aulas.`
+  );
   const aulasFixas = fixas.length;
   const aulasAlocadas = Object.keys(grade).length;
   const turmasEmEstagio = turmasOrdenadas.filter((turma) => turma.semestre_estagio === Number(semestre));
@@ -3707,80 +3818,45 @@ function GradeView({
   }
 
   function gerarSugestaoGeral() {
-    const proximaGrade: Record<string, Atribuicao> = Object.fromEntries(Object.entries(grade).filter(([key]) => fixas.includes(key)));
-    let pendentes = 0;
-
-    for (const turma of turmasOrdenadas) {
-      const fixasDaTurma = Object.entries(proximaGrade).filter(([key]) => key.startsWith(`${turma.id}-`));
-      const fixasPorAtribuicao = fixasDaTurma.reduce<Record<number, number>>((total, [, atribuicao]) => {
-        total[atribuicao.id] = (total[atribuicao.id] ?? 0) + 1;
-        return total;
-      }, {});
-      const pendencias = atribuicoes
-        .filter((item) => item.turma_id === turma.id && periodoDaEntidade(item) === periodoLetivo)
-        .map((atribuicao) => ({
-          atribuicao,
-          restantes: Math.max(atribuicao.aulas_semanais - (fixasPorAtribuicao[atribuicao.id] ?? 0), 0),
-        }))
-        .filter((item) => item.restantes > 0);
-
-      const podeAlocar = (atribuicao: Atribuicao, dia: string, periodo: number) => {
-        const key = generalSlotKey(turma.id, dia, periodo);
-        return (
-          !proximaGrade[key] &&
-          !turmaEmEstagio(turma, semestre, periodo) &&
-          !professorOcupado(proximaGrade, atribuicao, dia, periodo, key)
-        );
-      };
-
-      const alocarSimples = (atribuicao: Atribuicao) => {
-        for (const periodo of PERIODOS) {
-          for (const dia of DIAS_SEMANA) {
-            if (!podeAlocar(atribuicao, dia, periodo)) continue;
-            proximaGrade[generalSlotKey(turma.id, dia, periodo)] = atribuicao;
-            return true;
-          }
-        }
-        return false;
-      };
-
-      const alocarDupla = (atribuicao: Atribuicao) => {
-        for (const dia of DIAS_SEMANA) {
-          for (const periodo of PERIODOS) {
-            const proximoPeriodo = periodo + 1;
-            if (!PERIODOS.includes(proximoPeriodo)) continue;
-            if (!podeAlocar(atribuicao, dia, periodo) || !podeAlocar(atribuicao, dia, proximoPeriodo)) continue;
-            proximaGrade[generalSlotKey(turma.id, dia, periodo)] = atribuicao;
-            proximaGrade[generalSlotKey(turma.id, dia, proximoPeriodo)] = atribuicao;
-            return true;
-          }
-        }
-        return false;
-      };
-
-      for (const item of pendencias.filter((pendencia) => pendencia.atribuicao.prefere_aula_dupla)) {
-        while (item.restantes >= 2 && alocarDupla(item.atribuicao)) {
-          item.restantes -= 2;
-        }
-      }
-
-      for (const item of pendencias) {
-        while (item.restantes > 0 && alocarSimples(item.atribuicao)) {
-          item.restantes -= 1;
-        }
-      }
-
-      pendentes += pendencias.reduce((total, item) => total + item.restantes, 0);
-    }
+    if (!ocupacoesVerificadas) return;
+    const { grade: proximaGrade, pendentes, recuperadas } = gerarHorario({
+      grade: gradeDoPeriodo,
+      fixas,
+      cargas: turmasOrdenadas.flatMap((turma) => cargasDoPeriodo.filter((item) => item.turma_id === turma.id)),
+      dias: DIAS_SEMANA,
+      periodos: PERIODOS,
+      professorIndefinido,
+      bloqueado: (atribuicao, dia, periodo) => {
+        const turma = turmasPorId.get(atribuicao.turma_id);
+        return !turma || turmaEmEstagio(turma, semestre, periodo) || !!atividadeNoHorario(atribuicao, dia, periodo);
+      },
+    });
 
     setGrade(proximaGrade);
-    setMensagemGrade(pendentes > 0
-      ? `Sugestao gerada sem choque simples de professor. Ficaram ${pendentes} aulas sem encaixe.`
-      : "Sugestao gerada sem choque simples de professor e preservando as aulas fixas.");
+    setFixas((atuais) => atuais.filter((chave) => !!gradeDoPeriodo[chave]));
+    setPeriodoGerado(periodoLetivo);
+    const rearranjo = recuperadas > 0
+      ? ` Rearranjo: ${recuperadas} ${recuperadas === 1 ? "aula a mais encaixada" : "aulas a mais encaixadas"}.`
+      : "";
+    const resumo = pendentes > 0 ? ` Ficaram ${pendentes} aulas sem encaixe.` : "";
+    const aviso = Object.entries(proximaGrade).some(([chave, atribuicao]) => {
+      const [, dia, periodo] = chave.split("-");
+      return fixas.includes(chave) && atividadeNoHorario(atribuicao, dia, Number(periodo));
+    }) ? " Há aulas fixas em conflito com atividades; confira o resumo antes de salvar." : "";
+    setMensagemGrade(`Sugestão gerada sem mover as aulas fixas.${rearranjo}${resumo}${aviso}`);
+  }
+
+  function atividadeNoHorario(atribuicao: Atribuicao, dia: string, periodo: number) {
+    return ocupacoesPorHorario.get(chaveOcupacao(atribuicao.professor_id, dia, periodo));
   }
 
   function fixarAula(atribuicao: Atribuicao) {
-    if (!celulaSelecionada) return;
+    if (!celulaSelecionada || !ocupacoesVerificadas) return;
+    const atividade = atividadeNoHorario(atribuicao, celulaSelecionada.dia, celulaSelecionada.periodo);
+    if (atividade) {
+      setMensagemGrade(`${labelProfessorAtribuicao(atribuicao)} está ocupado com ${atividade} nesse horário.`);
+      return;
+    }
     const key = generalSlotKey(celulaSelecionada.turmaId, celulaSelecionada.dia, celulaSelecionada.periodo);
     const ocupacao = professorOcupado(grade, atribuicao, celulaSelecionada.dia, celulaSelecionada.periodo, key);
     if (ocupacao) {
@@ -3829,6 +3905,7 @@ function GradeView({
   }
 
   async function salvarHorario() {
+    if (!ocupacoesVerificadas || conflitosAtividade.length > 0) return;
     // Validação: nome não pode estar vazio
     if (!nomeHorario.trim() && Object.keys(grade).length === 0) {
       setMensagemGrade("Digite um nome para salvar o horario.");
@@ -3868,7 +3945,9 @@ function GradeView({
     });
 
     if (!response.ok) {
-      setMensagemGrade("Nao foi possivel salvar o horario.");
+      const erro = await response.json().catch(() => null);
+      setMensagemGrade(typeof erro?.detail === "string" ? erro.detail : "Nao foi possivel salvar o horario.");
+      if (response.status === 409) await onHorariosChanged();
       return;
     }
 
@@ -3979,6 +4058,7 @@ function GradeView({
     }, {});
 
     setPeriodoLetivo(periodoDaEntidade(horario));
+    setPeriodoGerado("");
     setGrade(gradeRecuperada);
     setFixas(horario.fixas);
     setNomeHorario(horario.nome);
@@ -4009,6 +4089,7 @@ function GradeView({
     setObservacoesHorario("");
     setGrade({});
     setFixas([]);
+    setPeriodoGerado("");
     await onHorariosChanged();
     setMensagemGrade(`Horario "${nome}" excluido.`);
   }
@@ -4026,7 +4107,10 @@ function GradeView({
         <button className="secondary icon-button" onClick={() => navegar(1)} title="Proximo dia" type="button">
           <ChevronRight size={18} />
         </button>
-        <select aria-label="Selecionar periodo letivo" onChange={(event) => setPeriodoLetivo(event.target.value)} value={periodoLetivo}>
+        <select aria-label="Selecionar periodo letivo" onChange={(event) => {
+          setPeriodoLetivo(event.target.value);
+          setPeriodoGerado("");
+        }} value={periodoLetivo}>
           {periodosLetivos.map((periodo) => (
             <option key={periodo} value={periodo}>Periodo {periodo}</option>
           ))}
@@ -4051,10 +4135,10 @@ function GradeView({
           <option value="revisao">Revisao</option>
           <option value="oficial">Oficial</option>
         </select>
-        <button className="primary" onClick={gerarSugestaoGeral} type="button">
+        <button className="primary" disabled={!ocupacoesVerificadas} onClick={gerarSugestaoGeral} type="button">
           <WandSparkles size={16} /> Gerar restante
         </button>
-        <button className="secondary" disabled={Object.keys(grade).length === 0} onClick={salvarHorario} type="button">
+        <button className="secondary" disabled={Object.keys(grade).length === 0 || !ocupacoesVerificadas || conflitosAtividade.length > 0} onClick={salvarHorario} type="button">
           {salvarLabel}
         </button>
         <button className="secondary" onClick={() => {
@@ -4064,6 +4148,7 @@ function GradeView({
           setObservacoesHorario("");
           setGrade({});
           setFixas([]);
+          setPeriodoGerado("");
           setMensagemGrade("✨ Novo horario iniciado. Digite um nome unico e comece a montar a grade.");
         }} type="button">
           <Plus size={16} /> Novo horario
@@ -4071,6 +4156,7 @@ function GradeView({
         <button className="secondary" onClick={() => {
           setGrade({});
           setFixas([]);
+          setPeriodoGerado("");
           setHorarioSelecionadoId("");
           setObservacoesHorario("");
           setMensagemGrade("Grade limpa.");
@@ -4115,6 +4201,66 @@ function GradeView({
       </section>
 
       <div className="status-line">{mensagemGrade}</div>
+      {!ocupacoesVerificadas && (
+        <div className="status-line" role="status">
+          {ocupacoesDoPeriodo ? "Não foi possível verificar as atividades do período. Clique em Atualizar." : "Verificando as atividades do período..."}
+        </div>
+      )}
+
+      {diagnostico && (
+        <section className="panel schedule-diagnostics">
+          <div className="panel-title">
+            <ClipboardList size={18} />
+            <h2>Diagnóstico da grade</h2>
+          </div>
+          {cargasDoPeriodo.length === 0 && <p>Nenhuma carga atribuída neste período.</p>}
+          <GrupoDiagnostico
+            titulo="Aulas sem encaixe"
+            total={diagnostico.faltantes.reduce((total, item) => total + item.faltam, 0)}
+            vazio="Nenhuma aula sem encaixe."
+          >
+            {diagnostico.faltantes.map(({ carga, alocadas, faltam, horariosLivres, bloqueios }) => (
+              <li key={carga.id}>
+                <strong>{carga.disciplina_nome} · {carga.turma_nome}</strong>
+                <span>{labelProfessorAtribuicao(carga)} · {alocadas}/{carga.aulas_semanais} aulas na grade · {faltam} por encaixar</span>
+                <span>{horariosLivres > 0
+                  ? `${horariosLivres} ${horariosLivres === 1 ? "horário livre" : "horários livres"} na grade atual.`
+                  : `Sem horário livre na grade atual${bloqueios.length ? `. Bloqueios encontrados: ${bloqueios.join(", ")}` : ""}.`}</span>
+              </li>
+            ))}
+          </GrupoDiagnostico>
+          <GrupoDiagnostico
+            titulo="Duplas separadas"
+            total={diagnostico.duplasSeparadas.reduce((total, item) => total + item.separadas, 0)}
+            vazio="Nenhuma dupla separada entre as aulas já encaixadas."
+          >
+            {diagnostico.duplasSeparadas.map(({ carga, formadas, separadas, avulsas }) => (
+              <li key={carga.id}>
+                <strong>{carga.disciplina_nome} · {carga.turma_nome}</strong>
+                <span>{labelProfessorAtribuicao(carga)} · {formadas} {formadas === 1 ? "dupla formada" : "duplas formadas"} · {separadas} {separadas === 1 ? "dupla separada" : "duplas separadas"}</span>
+                <span>Aulas avulsas: {avulsas.map(({ dia, periodo }) => formatarHorarioGrade(dia, periodo)).join("; ")}</span>
+              </li>
+            ))}
+          </GrupoDiagnostico>
+          <GrupoDiagnostico
+            titulo="Aulas fixas em conflito"
+            total={diagnostico.conflitosFixos.length}
+            vazio="Nenhum conflito em aula fixa."
+          >
+            {diagnostico.conflitosFixos.map(({ chave, carga, dia, periodo, atividade, outrasAulas, estagio }) => (
+              <li key={chave}>
+                <strong>{carga.disciplina_nome} · {carga.turma_nome}</strong>
+                <span>{labelProfessorAtribuicao(carga)} · {formatarHorarioGrade(dia, periodo)}</span>
+                {atividade && <span>Atividade fora de sala: {atividade}.</span>}
+                {estagio && <span>Estágio da turma neste horário.</span>}
+                {outrasAulas.length > 0 && (
+                  <span>Professor em outra aula: {outrasAulas.map(({ carga: outra }) => `${outra.disciplina_nome} (${outra.turma_nome})`).join("; ")}.</span>
+                )}
+              </li>
+            ))}
+          </GrupoDiagnostico>
+        </section>
+      )}
 
       <section className="panel general-panel">
         <div className="general-title">
@@ -4161,12 +4307,13 @@ function GradeView({
           <span>{aulasFixas} aulas fixas travadas manualmente.</span>
           <span>{aulasAlocadas} aulas alocadas na grade atual.</span>
           <span>{conflitos.length} conflitos simples de professor detectados.</span>
-          <span>{validacoes.length} validacoes de carga pendentes.</span>
+          <span>{conflitosAtividade.length} conflitos entre aulas e atividades.</span>
+          <span>{validacoes.length} cargas acima do previsto.</span>
           <span>{turmasEmEstagio.length} turmas com estagio bloqueado neste semestre.</span>
         </div>
-        {[...conflitos, ...validacoes].length > 0 && (
+        {[...conflitos, ...conflitosAtividade, ...validacoes].length > 0 && (
           <div className="conflict-list">
-            {[...conflitos, ...validacoes].map((validacao) => (
+            {[...conflitos, ...conflitosAtividade, ...validacoes].map((validacao) => (
               <span key={validacao}>{validacao}</span>
             ))}
           </div>
@@ -4212,10 +4359,12 @@ function GradeView({
                     celulaSelecionada.periodo,
                     generalSlotKey(celulaSelecionada.turmaId, celulaSelecionada.dia, celulaSelecionada.periodo)
                   );
+                  const atividade = atividadeNoHorario(item, celulaSelecionada.dia, celulaSelecionada.periodo);
+                  const bloqueada = !ocupacoesVerificadas || !!ocupacao || !!atividade;
                   return (
                     <button
-                      className={ocupacao ? "assignment-menu-item blocked" : "assignment-menu-item"}
-                      disabled={!!ocupacao}
+                      className={bloqueada ? "assignment-menu-item blocked" : "assignment-menu-item"}
+                      disabled={bloqueada}
                       key={item.id}
                       onClick={() => {
                         fixarAula(item);
@@ -4234,6 +4383,7 @@ function GradeView({
                           Choque: {labelProfessorAtribuicao(item, item.turma_nome)} ja esta em {ocupacao.turmaNome}
                         </div>
                       )}
+                      {atividade && <div className="assignment-conflict">Atividade fora de sala: {atividade}</div>}
                       <div style={{ fontSize: "11px", color: "#999", marginTop: "4px" }}>
                         {usado} de {item.aulas_semanais} ({restante} disponível{restante !== 1 ? 's' : ''})
                       </div>
@@ -4277,6 +4427,24 @@ function GradeView({
         </>
       )}
     </>
+  );
+}
+
+function formatarHorarioGrade(dia: string, periodo: number) {
+  return `${dia === "Terca" ? "Terça" : dia}, ${periodo}ª aula`;
+}
+
+function GrupoDiagnostico({ titulo, total, vazio, children }: {
+  titulo: string;
+  total: number;
+  vazio: string;
+  children: ReactNode;
+}) {
+  return (
+    <details className="schedule-diagnostic-group" open={total > 0}>
+      <summary><span>{titulo}</span><strong>{total}</strong></summary>
+      {total > 0 ? <ul tabIndex={0} aria-label={titulo}>{children}</ul> : <p>{vazio}</p>}
+    </details>
   );
 }
 
@@ -5563,6 +5731,10 @@ function slotKey(dia: string, periodo: number) {
   return `${dia}-${periodo}`;
 }
 
+function chaveOcupacao(professorId: number, dia: string, periodo: number) {
+  return `${professorId}-${dia}-${periodo}`;
+}
+
 function generalSlotKey(turmaId: number, dia: string, periodo: number) {
   return `${turmaId}-${dia}-${periodo}`;
 }
@@ -5579,27 +5751,6 @@ function detectarConflitos(grade: Record<string, Atribuicao>) {
   return Object.values(porProfessorHorario)
     .filter((itens) => itens.length > 1)
     .map((itens) => `Choque: ${itens[0]} aparece em ${itens.length} turmas.`);
-}
-
-function validarGrade(grade: Record<string, Atribuicao>, atribuicoes: Atribuicao[], periodoLetivo: string) {
-  const alocadasPorAtribuicao = Object.values(grade).reduce<Record<number, number>>((total, atribuicao) => {
-    total[atribuicao.id] = (total[atribuicao.id] ?? 0) + 1;
-    return total;
-  }, {});
-
-  return atribuicoes
-    .filter((atribuicao) => periodoDaEntidade(atribuicao) === periodoLetivo)
-    .flatMap((atribuicao) => {
-      const alocadas = alocadasPorAtribuicao[atribuicao.id] ?? 0;
-      if (alocadas === 0) return [];
-      if (alocadas < atribuicao.aulas_semanais) {
-        return [`Carga incompleta: ${atribuicao.disciplina_nome} (${atribuicao.turma_nome}) tem ${alocadas}/${atribuicao.aulas_semanais} aulas.`];
-      }
-      if (alocadas > atribuicao.aulas_semanais) {
-        return [`Carga excedida: ${atribuicao.disciplina_nome} (${atribuicao.turma_nome}) tem ${alocadas}/${atribuicao.aulas_semanais} aulas.`];
-      }
-      return [];
-    });
 }
 
 function exportarGradeCsv(grade: Record<string, Atribuicao>, turmas: Turma[], periodoLetivo: string) {

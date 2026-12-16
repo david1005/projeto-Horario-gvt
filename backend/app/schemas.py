@@ -254,6 +254,13 @@ class AlocacaoAtividadeRead(BaseModel):
     periodo: int
 
 
+class OcupacaoAtividadeRead(BaseModel):
+    professor_id: int
+    dia_semana: str
+    periodo: int
+    tipo_nome: str
+
+
 class AulaProfessorRead(BaseModel):
     atribuicao_id: int
     disciplina_nome: str

@@ -55,6 +55,7 @@ from app.schemas import (
     MatrizCurricularLoteCreate,
     MatrizCurricularLoteRead,
     MatrizCurricularRead,
+    OcupacaoAtividadeRead,
     PeriodoLetivoCreate,
     PeriodoLetivoRead,
     ProfessorCreate,
@@ -1454,6 +1455,12 @@ def excluir_alocacao_atividade(
     db.commit()
 
 
+@router.get("/ocupacoes-atividades", response_model=list[OcupacaoAtividadeRead])
+def listar_ocupacoes_atividades(periodo_letivo: str, db: Session = Depends(get_db)) -> list[OcupacaoAtividadeRead]:
+    _validar_codigo_periodo(periodo_letivo)
+    return _ocupacoes_atividades(periodo_letivo, db)
+
+
 @router.post("/horarios", response_model=HorarioSalvoRead, status_code=status.HTTP_201_CREATED)
 def salvar_horario(payload: HorarioSalvoCreate, db: Session = Depends(get_db)) -> HorarioSalvoRead:
     """
@@ -1462,6 +1469,7 @@ def salvar_horario(payload: HorarioSalvoCreate, db: Session = Depends(get_db)) -
     Se o nome do horário já existe no sistema (case-insensitive), o horário existente 
     é atualizado com os novos dados em vez de criar um duplicado.
     """
+    _validar_grade_sem_choque_com_atividades(payload, db)
     existente = (
         db.query(HorarioSalvo)
         .filter(
@@ -1513,6 +1521,7 @@ def atualizar_horario(horario_id: int, payload: HorarioSalvoCreate, db: Session 
     if horario is None:
         raise HTTPException(status_code=404, detail="Horario nao encontrado")
     
+    _validar_grade_sem_choque_com_atividades(payload, db)
     for key, value in payload.model_dump().items():
         setattr(horario, key, value)
     db.commit()
@@ -1716,6 +1725,58 @@ def _alocacao_atividade_read(
         dia_semana=alocacao.dia_semana,
         periodo=alocacao.periodo,
     )
+
+
+def _ocupacoes_atividades(periodo_letivo: str, db: Session) -> list[OcupacaoAtividadeRead]:
+    ocupacoes = (
+        db.query(
+            AtividadeForaSala.professor_id,
+            AlocacaoAtividadeProfessor.dia_semana,
+            AlocacaoAtividadeProfessor.periodo,
+            func.coalesce(TipoAtividade.nome, AtividadeForaSala.tipo),
+        )
+        .select_from(AlocacaoAtividadeProfessor)
+        .join(AtividadeForaSala, AlocacaoAtividadeProfessor.atividade_id == AtividadeForaSala.id)
+        .outerjoin(TipoAtividade, TipoAtividade.codigo == AtividadeForaSala.tipo)
+        .filter(AtividadeForaSala.periodo_letivo == periodo_letivo)
+        .order_by(AlocacaoAtividadeProfessor.id)
+        .all()
+    )
+    return [
+        OcupacaoAtividadeRead(professor_id=professor, dia_semana=dia, periodo=periodo, tipo_nome=tipo)
+        for professor, dia, periodo, tipo in ocupacoes
+    ]
+
+
+def _validar_grade_sem_choque_com_atividades(payload: HorarioSalvoCreate, db: Session) -> None:
+    if not payload.grade:
+        return
+    ocupacoes = {
+        (item.professor_id, item.dia_semana, item.periodo): item.tipo_nome
+        for item in _ocupacoes_atividades(payload.periodo_letivo, db)
+    }
+    if not ocupacoes:
+        return
+    professores_por_atribuicao = dict(
+        db.query(Atribuicao.id, Atribuicao.professor_id)
+        .filter(Atribuicao.id.in_(set(payload.grade.values())))
+        .all()
+    )
+    for chave, atribuicao_id in payload.grade.items():
+        partes = chave.rsplit("-", 2)
+        if len(partes) != 3:
+            continue
+        turma_id, dia, periodo_texto = partes
+        try:
+            periodo = int(periodo_texto)
+        except ValueError:
+            continue
+        atividade = ocupacoes.get((professores_por_atribuicao.get(atribuicao_id), dia, periodo))
+        if atividade is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Turma {turma_id}, {dia}, {periodo}a aula: professor ocupado com {atividade}.",
+            )
 
 
 def _horario_read(horario: HorarioSalvo) -> HorarioSalvoRead:
