@@ -268,7 +268,7 @@ async function fetchComTokenLocal(url: string, options?: RequestInit) {
     ...(options?.headers as Record<string, string> | undefined),
   };
   if (token) {
-    headers.Authorization = `Bearer ${token}`;
+    headers["X-Horario-Token"] = token;
   }
   const response = await fetch(url, { ...options, headers });
   if (token && response.status === 401 && token === localStorage.getItem("token")) {

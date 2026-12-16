@@ -58,12 +58,19 @@ def criar_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm="HS256")
 
 
-def usuario_atual(authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> Usuario:
-    if not authorization or not authorization.startswith("Bearer "):
+def usuario_atual(
+    authorization: str | None = Header(default=None),
+    token_horario: str | None = Header(default=None, alias="X-Horario-Token"),
+    db: Session = Depends(get_db),
+) -> Usuario:
+    # Keep Authorization available for the portal's HTTP Basic authentication.
+    token = token_horario
+    if token is None and authorization and authorization.startswith("Bearer "):
+        token = authorization.removeprefix("Bearer ")
+    if not token or not token.strip():
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token nao fornecido")
-    token = authorization.removeprefix("Bearer ").strip()
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+        payload = jwt.decode(token.strip(), settings.SECRET_KEY, algorithms=["HS256"])
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expirado")
     except jwt.InvalidTokenError:
